@@ -73,13 +73,13 @@ function createFcm({ env = process.env, fetchImpl = fetch, logger = console } = 
 
   /** Push to a list of tokens. Never throws. onPrune(token) for dead tokens. */
   async function sendToTokens(tokens, { title, body, data = {} }, onPrune) {
-    const result = { configured: configured(), devices: tokens.length, sent: 0, pruned: 0, failed: 0, skipped: null };
+    const result = { configured: configured(), project: creds ? creds.project_id : null, devices: tokens.length, sent: 0, pruned: 0, failed: 0, skipped: null, error: null };
     const finish = () => { lastResult = { at: new Date().toISOString(), ...result }; return result; };
     if (!result.configured) { result.skipped = 'no-credentials'; return finish(); }
     if (!tokens.length) { result.skipped = 'no-devices'; return finish(); }
     let token;
     try { token = await getAccessToken(); }
-    catch (e) { result.failed = tokens.length; logger.error(`[fcm] ${e.message}`); return finish(); }
+    catch (e) { result.failed = tokens.length; result.error = e.message; logger.error(`[fcm] ${e.message}`); return finish(); }
     const apiBase = (env.FCM_API_BASE || 'https://fcm.googleapis.com').replace(/\/$/, '');
     const url = `${apiBase}/v1/projects/${creds.project_id}/messages:send`;
     const queue = [...tokens];
@@ -115,10 +115,11 @@ function createFcm({ env = process.env, fetchImpl = fetch, logger = console } = 
             if (onPrune) { try { onPrune(t); } catch { /* ignore */ } }
           } else {
             result.failed++;
-            logger.error(`[fcm] send failed HTTP ${r.status} ${code}`.trim());
+            result.error = `HTTP ${r.status} ${code} ${(d.error && d.error.message) || ''}`.trim().slice(0, 300);
+            logger.error(`[fcm] send failed ${result.error}`);
           }
         } catch (e) {
-          result.failed++;
+          result.failed++; result.error = e.message;
           logger.error(`[fcm] send error ${e.message}`);
         }
       }

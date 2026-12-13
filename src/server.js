@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS notifications(
   type TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
   related_id TEXT, data TEXT, broadcast_id INTEGER,
   is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ad_media(name TEXT PRIMARY KEY, mime TEXT, data BLOB);
 CREATE TABLE IF NOT EXISTS ads(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
@@ -1266,11 +1267,12 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && seg.length === 4 && seg[0] === 'api' && seg[1] === 'public' &&
         seg[2] === 'ads-media' && /^[A-Za-z0-9._-]+$/.test(seg[3])) {
       const filePath = path.join(DATA_DIR, 'ads-media', seg[3]);
-      if (!fs.existsSync(filePath)) return err(res, 404, 'الملف غير موجود');
+      const stored = db.prepare('SELECT mime,data FROM ad_media WHERE name=?').get(seg[3]);
+      if (!stored && !fs.existsSync(filePath)) return err(res, 404, 'الملف غير موجود');
       const ext = path.extname(seg[3]).toLowerCase();
       const mime = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
         '.mp4': 'video/mp4', '.webm': 'video/webm' }[ext] || 'application/octet-stream';
-      const data = fs.readFileSync(filePath);
+      const data = stored ? stored.data : fs.readFileSync(filePath);
       res._wesalCode = 200;
       res.writeHead(200, { 'Content-Type': mime, 'Content-Length': data.length,
         'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
@@ -2841,6 +2843,7 @@ const server = http.createServer(async (req, res) => {
         fs.mkdirSync(adsDir, { recursive: true });
         const fileName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${media.ext}`;
         fs.writeFileSync(path.join(adsDir, fileName), buf);
+        db.prepare('INSERT OR REPLACE INTO ad_media(name,mime,data) VALUES(?,?,?)').run(fileName, media.mime, buf);
         audit('employee', emp.id, emp.username, 'ad_media_upload', fileName, 'ok', ip,
           { mediaType: media.mediaType, size: buf.length });
         return send(res, 201, {

@@ -268,6 +268,7 @@ CREATE INDEX IF NOT EXISTS idx_activation_user ON activation_codes(user_id, id D
 {
   const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
   if (!cols.includes('phone_verified')) db.exec('ALTER TABLE users ADD COLUMN phone_verified INTEGER DEFAULT 0');
+  if (!cols.includes('password_reset_requested_at')) db.exec('ALTER TABLE users ADD COLUMN password_reset_requested_at TEXT');
   if (!cols.includes('phone_verify_requested_at')) db.exec('ALTER TABLE users ADD COLUMN phone_verify_requested_at TEXT');
 }
 // Migration: rotating refresh tokens on sessions (hashed at rest).
@@ -855,6 +856,8 @@ const publicUser = (u) => ({
   customerNumber: u.customer_number || null, status: u.status, accountStatus: u.status,
   statusReason: u.status_reason || null, activated: !!u.activated,
   ...phoneVerificationState(u),
+  passwordResetRequested: !!u.password_reset_requested_at,
+  passwordResetRequestedAt: u.password_reset_requested_at || null,
   createdAt: u.created_at, lastLoginAt: u.last_login_at || null,
 });
 const employeeItem = (e) => ({
@@ -955,12 +958,12 @@ function ticketItem(t, withMessages) {
 // Issuing a code revokes only prior unused codes of the SAME purpose, so a
 // phone code never kills an activation code and vice versa.
 function issueActivationCode(userId, createdBy, purpose) {
-  const p = purpose === 'phone_verification' ? 'phone_verification' : 'account_activation';
+  const p = ['phone_verification','password_reset'].includes(purpose) ? purpose : 'account_activation';
   db.prepare(`UPDATE activation_codes SET revoked_at=?
               WHERE user_id=? AND purpose=? AND used_at IS NULL AND revoked_at IS NULL`)
     .run(now(), userId, p);
   const code = String(crypto.randomInt(100000, 1000000));
-  const expiresAt = Date.now() + (p === 'phone_verification' ? PHONE_VERIFY_TTL_MS : ACTIVATION_TTL_MS);
+  const expiresAt = Date.now() + (p === 'account_activation' ? ACTIVATION_TTL_MS : PHONE_VERIFY_TTL_MS);
   db.prepare(`INSERT INTO activation_codes(user_id,code_hash,purpose,expires_at,created_by,created_at)
               VALUES(?,?,?,?,?,?)`)
     .run(userId, hashPassword(code), p, expiresAt, createdBy || null, now());
@@ -1493,6 +1496,74 @@ const server = http.createServer(async (req, res) => {
         `مرحبًا ${row.full_name}، تم تفعيل حسابك في وصال. رقم العميل: ${row.customer_number}`, row.id);
       audit('public', row.id, row.full_name, 'activate', row.username, 'ok', ip);
       return send(res, 200, { ok: true });
+    }
+
+
+    // POST /api/public/forgot-password {identifier} — request only; admin
+    // sends the 6-digit code via WhatsApp. Generic response (no enumeration).
+    if (method === 'POST' && pathname === '/api/public/forgot-password') {
+      const b = await readJson(req);
+      const identifier = str(b.identifier || b.username || b.mobile, 64);
+      if (!identifier) return err(res, 400, 'أدخل اسم المستخدم أو رقم الجوال');
+      if (rateLimited('forgot', ip + ':' + identifier.toLowerCase(), 10, 15 * 60 * 1000)) {
+        return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
+      }
+      const mobile = normalizeMobile(identifier);
+      const row = mobile
+        ? db.prepare('SELECT * FROM users WHERE mobile=?').get(mobile)
+        : db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(identifier);
+      if (row && row.status === 'approved') {
+        db.prepare('UPDATE users SET password_reset_requested_at=?, updated_at=? WHERE id=?')
+          .run(now(), now(), row.id);
+        notify('admin', null, 'password_reset_request', 'طلب استعادة كلمة المرور',
+          `طلب ${row.full_name} (${row.mobile}) استعادة كلمة المرور، أرسل له كود التأكيد عبر واتساب`, row.id);
+        audit('public', row.id, row.full_name, 'password_reset_request', row.username, 'ok', ip);
+      }
+      return send(res, 200, { ok: true,
+        message: 'تم إرسال طلبك إلى الإدارة، سيصلك كود تأكيد من 6 أرقام عبر واتساب' });
+    }
+
+    // POST /api/public/forgot-password/reset {identifier, code, newPassword}
+    if (method === 'POST' && pathname === '/api/public/forgot-password/reset') {
+      const b = await readJson(req);
+      const identifier = str(b.identifier || b.username || b.mobile, 64);
+      const code = str(b.code, 16);
+      const password = typeof b.newPassword === 'string' ? b.newPassword : '';
+      if (!identifier || !/^\d{6}$/.test(code)) return err(res, 400, 'أدخل كود التأكيد المكوّن من 6 أرقام');
+      if (!strongPassword(password)) return err(res, 400, STRONG_MSG);
+      if (rateLimited('forgot-reset', ip + ':' + identifier.toLowerCase(), 20, 15 * 60 * 1000)) {
+        return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
+      }
+      const mobile = normalizeMobile(identifier);
+      const row = mobile
+        ? db.prepare('SELECT * FROM users WHERE mobile=?').get(mobile)
+        : db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(identifier);
+      if (!row) return err(res, 401, 'كود التأكيد غير صحيح');
+      const rec = db.prepare(`SELECT * FROM activation_codes
+                              WHERE user_id=? AND purpose='password_reset'
+                                AND used_at IS NULL AND revoked_at IS NULL
+                              ORDER BY id DESC LIMIT 1`).get(row.id);
+      if (!rec) return err(res, 400, 'لا يوجد كود تأكيد فعّال، اطلب الاستعادة من جديد');
+      if (rec.expires_at < Date.now()) return err(res, 410, 'انتهت صلاحية كود التأكيد، اطلب الاستعادة من جديد');
+      if (rec.attempts >= PHONE_VERIFY_MAX_ATTEMPTS) {
+        return err(res, 429, 'تجاوزت عدد المحاولات، اطلب كودًا جديدًا');
+      }
+      if (!verifyPassword(code, rec.code_hash)) {
+        db.prepare('UPDATE activation_codes SET attempts=attempts+1 WHERE id=?').run(rec.id);
+        audit('public', row.id, row.full_name, 'password_reset_verify', row.username, 'bad_code', ip,
+          { attempts: rec.attempts + 1 });
+        return err(res, 401, 'كود التأكيد غير صحيح',
+          { attemptsRemaining: Math.max(0, PHONE_VERIFY_MAX_ATTEMPTS - (rec.attempts + 1)) });
+      }
+      db.prepare('UPDATE activation_codes SET used_at=? WHERE id=?').run(now(), rec.id);
+      db.prepare(`UPDATE users SET password_hash=?, password_reset_requested_at=NULL,
+                  failed_logins=0, locked_until=0, updated_at=? WHERE id=?`)
+        .run(hashPassword(password), now(), row.id);
+      revokeAllSessions('user', row.id);
+      notify('user', row.id, 'password_reset', 'تم تغيير كلمة المرور',
+        'تم تعيين كلمة مرور جديدة لحسابك في وصال، سجّل الدخول بها.', row.id);
+      audit('public', row.id, row.full_name, 'password_reset', row.username, 'ok', ip);
+      return send(res, 200, { ok: true, message: 'تم تعيين كلمة المرور الجديدة، سجّل الدخول' });
     }
 
     if (method === 'POST' && pathname === '/api/public/login') {
@@ -2295,6 +2366,23 @@ const server = http.createServer(async (req, res) => {
             .run(row.id, emp.id, emp.username, note, now());
           audit('employee', emp.id, emp.username, 'customer_note', row.id, 'ok', ip);
           return send(res, 201, { ok: true });
+        }
+
+        // POST /api/admin/customers/:id/password-reset-code — issue 6-digit
+        // reset code; admin sends via returned WhatsApp link. Hashed only.
+        if (method === 'POST' && seg.length === 5 && seg[4] === 'password-reset-code') {
+          if (!hasPerm(emp, 'customers.review') && !hasPerm(emp, 'activation.manage')) {
+            return err(res, 403, 'ليس لديك صلاحية تنفيذ هذا الإجراء',
+              { code: 'FORBIDDEN', permission: 'customers.review', role: emp.role });
+          }
+          const issued = issueActivationCode(row.id, emp.username, 'password_reset');
+          audit('employee', emp.id, emp.username, 'password_reset_issue', row.id, 'ok', ip);
+          const message = `كود تأكيد استعادة كلمة مرور وصال: ${issued.code}`;
+          return send(res, 200, {
+            ok: true, code: issued.code,
+            whatsappLink: `https://wa.me/${row.mobile.replace(/\D/g, '')}?text=${encodeURIComponent(message)}`,
+            expiresAt: issued.expiresAt,
+          });
         }
         // POST /api/admin/customers/:id/phone-verification — issue a 6-digit
         // phone code (10 min) BEFORE account approval; admin sends it via

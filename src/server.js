@@ -133,7 +133,7 @@ CREATE TABLE IF NOT EXISTS users(
 CREATE TABLE IF NOT EXISTS documents(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL REFERENCES users(id),
-  doc_type TEXT NOT NULL, file_path TEXT NOT NULL, mime TEXT, size INTEGER,
+  doc_type TEXT NOT NULL, file_path TEXT, mime TEXT, size INTEGER, data BLOB,
   created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS customer_notes(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -307,6 +307,22 @@ CREATE INDEX IF NOT EXISTS idx_activation_user ON activation_codes(user_id, id D
   if (!cols.includes('token_version')) db.exec('ALTER TABLE sessions ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_refresh ON sessions(refresh_hash)');
+// Migration: ID document bytes live IN the DB (like ad_media) so the B2
+// snapshot carries them across Render redeploys — files on the ephemeral
+// disk were lost while document rows survived («الوثيقة غير موجودة»).
+{
+  const cols = db.prepare('PRAGMA table_info(documents)').all().map((c) => c.name);
+  if (!cols.includes('data')) db.exec('ALTER TABLE documents ADD COLUMN data BLOB');
+  // Backfill any legacy files still on disk into the DB.
+  for (const d of db.prepare('SELECT id,file_path FROM documents WHERE data IS NULL AND file_path IS NOT NULL').all()) {
+    try {
+      if (fs.existsSync(d.file_path)) {
+        const buf = fs.readFileSync(d.file_path);
+        db.prepare('UPDATE documents SET data=?, size=? WHERE id=?').run(buf, buf.length, d.id);
+      }
+    } catch { /* lost file: row stays, reported unavailable */ }
+  }
+}
 db.exec(`CREATE TABLE IF NOT EXISTS employee_device_tokens(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   employee_id INTEGER NOT NULL REFERENCES employees(id),
@@ -651,17 +667,26 @@ function computeFee(fromBankId, toBankId, amount) {
 }
 
 // ---------- crypto: PBKDF2 + JWT HS256 ----------
+// Passwords typed/copied on Arabic keyboards may carry surrounding spaces
+// or Arabic-Indic digits (٠١٢٣). Create-form trimmed the temp password but
+// login did not, so the same-looking password failed. Normalize both sides;
+// verify also accepts the raw form for hashes stored before this fix.
+const normalizePassword = (pw) => String(pw ?? '').trim()
+  .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+  .replace(/[\u06f0-\u06f9]/g, (c) => String(c.charCodeAt(0) - 0x06f0));
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.pbkdf2Sync(pw, salt, 210000, 32, 'sha256');
+  const hash = crypto.pbkdf2Sync(normalizePassword(pw), salt, 210000, 32, 'sha256');
   return `pbkdf2$210000$${salt.toString('base64')}$${hash.toString('base64')}`;
 }
 function verifyPassword(pw, stored) {
   try {
     const [, iter, saltB64, hashB64] = String(stored).split('$');
     const expected = Buffer.from(hashB64, 'base64');
-    const hash = crypto.pbkdf2Sync(pw, Buffer.from(saltB64, 'base64'), parseInt(iter, 10), expected.length, 'sha256');
-    return crypto.timingSafeEqual(hash, expected);
+    const check = (candidate) => crypto.timingSafeEqual(
+      crypto.pbkdf2Sync(candidate, Buffer.from(saltB64, 'base64'), parseInt(iter, 10), expected.length, 'sha256'),
+      expected);
+    return check(normalizePassword(pw)) || check(String(pw ?? ''));
   } catch { return false; }
 }
 const b64u = (buf) => Buffer.from(buf).toString('base64url');
@@ -895,7 +920,7 @@ const employeeItem = (e) => ({
   createdAt: e.created_at, lastLoginAt: e.last_login_at || null,
 });
 function docSides(userId) {
-  const rows = db.prepare('SELECT id,doc_type FROM documents WHERE user_id=? ORDER BY id DESC').all(userId);
+  const rows = db.prepare('SELECT id,doc_type,(data IS NOT NULL) AS available FROM documents WHERE user_id=? ORDER BY id DESC').all(userId).filter((d)=>d.available);
   const front = rows.find((d) => d.doc_type === 'id_front');
   const back = rows.find((d) => d.doc_type === 'id_back');
   const legacy = rows.find((d) => ['id_card', 'passport'].includes(d.doc_type));
@@ -1408,7 +1433,7 @@ const server = http.createServer(async (req, res) => {
       if (rateLimited('id-upload', ip, 30, 60 * 60 * 1000)) return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
       const row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
       if (!row) return err(res, 404, 'طلب التسجيل غير موجود');
-      if (!['pending', 'verifying', 'needs_data'].includes(row.status)) {
+      if (!['pending', 'verifying', 'needs_data', 'approved'].includes(row.status)) {
         return err(res, 409, 'لا يمكن رفع الهوية لهذا الطلب في حالته الحالية', { accountStatus: row.status });
       }
       const docType = String(req.headers['x-doc-type'] || '');
@@ -1419,20 +1444,18 @@ const server = http.createServer(async (req, res) => {
       if (!buf.length) return err(res, 400, 'لم يتم استلام صورة الوثيقة');
       const img = sniffImage(buf);
       if (!img) return err(res, 400, 'الصورة غير صالحة، ارفع صورة JPEG أو PNG أو WebP');
-      const fileName = `${row.id}-${crypto.randomBytes(6).toString('hex')}.${img.ext}`;
-      const filePath = path.join(DOC_DIR, fileName);
-      fs.writeFileSync(filePath, buf); // protected storage: served only to authorized employees
-      // Re-uploading a side replaces the previous image of that side.
-      for (const old of db.prepare('SELECT * FROM documents WHERE user_id=? AND doc_type=?').all(row.id, docType)) {
-        try { fs.rmSync(old.file_path, { force: true }); } catch { /* ignore */ }
+      // Bytes stored in DB (protected: served only to authorized employees,
+      // carried by B2 snapshot across redeploys — never ephemeral disk).
+      for (const old of db.prepare('SELECT id,file_path FROM documents WHERE user_id=? AND doc_type=?').all(row.id, docType)) {
+        try { if (old.file_path) fs.rmSync(old.file_path, { force: true }); } catch { /* ignore */ }
         db.prepare('DELETE FROM documents WHERE id=?').run(old.id);
       }
-      db.prepare('INSERT INTO documents(user_id,doc_type,file_path,mime,size,created_at) VALUES(?,?,?,?,?,?)')
-        .run(row.id, docType, filePath, img.mime, buf.length, now());
+      db.prepare('INSERT INTO documents(user_id,doc_type,file_path,mime,size,data,created_at) VALUES(?,?,NULL,?,?,?,?)')
+        .run(row.id, docType, img.mime, buf.length, buf, now());
       const sides = docSides(row.id);
       const complete = sides.hasDocument;
       if (complete) {
-        db.prepare("UPDATE users SET status='verifying', status_reason=NULL, updated_at=? WHERE id=?").run(now(), row.id);
+        if (row.status !== 'approved') db.prepare("UPDATE users SET status='verifying', status_reason=NULL, updated_at=? WHERE id=?").run(now(), row.id);
         notify('admin', null, 'id_uploaded', 'وثيقة هوية جاهزة للمراجعة',
           `رفع ${row.full_name} (${row.mobile}) وجهي الهوية، الطلب قيد التحقق`, row.id);
       }
@@ -2386,8 +2409,8 @@ const server = http.createServer(async (req, res) => {
         if (!row) return err(res, 404, 'العميل غير موجود');
         if (method === 'GET' && seg.length === 4) {
           if (need('customers.view')) return;
-          const documents = db.prepare('SELECT id,doc_type,mime,size,created_at FROM documents WHERE user_id=? ORDER BY id DESC')
-            .all(row.id).map((d) => ({ id: d.id, docType: d.doc_type, mime: d.mime, size: d.size, createdAt: d.created_at }));
+          const documents = db.prepare('SELECT id,doc_type,mime,size,created_at,(data IS NOT NULL) AS available FROM documents WHERE user_id=? ORDER BY id DESC')
+            .all(row.id).map((d) => ({ id: d.id, docType: d.doc_type, mime: d.mime, size: d.size, createdAt: d.created_at, available: !!d.available }));
           const notes = db.prepare('SELECT * FROM customer_notes WHERE user_id=? ORDER BY id DESC').all(row.id)
             .map((n) => ({ id: n.id, employeeName: n.employee_name, note: n.note, createdAt: n.created_at }));
           const transfers = db.prepare('SELECT * FROM transfers WHERE user_id=? ORDER BY id DESC LIMIT 50')
@@ -2396,10 +2419,10 @@ const server = http.createServer(async (req, res) => {
         }
         if (method === 'GET' && seg.length === 5 && seg[4] === 'document') {
           if (need('customers.view')) return;
-          const doc = db.prepare('SELECT * FROM documents WHERE user_id=? ORDER BY id DESC LIMIT 1').get(row.id);
-          if (!doc || !fs.existsSync(doc.file_path)) return err(res, 404, 'لا توجد وثيقة هوية لهذا العميل');
+          const doc = db.prepare('SELECT * FROM documents WHERE user_id=? AND data IS NOT NULL ORDER BY id DESC LIMIT 1').get(row.id);
+          if (!doc) return err(res, 404, 'لا توجد وثيقة هوية لهذا العميل');
           audit('employee', emp.id, emp.username, 'document_view', row.id, 'ok', ip);
-          const data = fs.readFileSync(doc.file_path);
+          const data = Buffer.from(doc.data);
           res.writeHead(200, {
             'Content-Type': doc.mime || 'application/octet-stream', 'Content-Length': data.length,
             'Content-Disposition': 'inline', 'Access-Control-Allow-Origin': '*',
@@ -2411,9 +2434,10 @@ const server = http.createServer(async (req, res) => {
           if (need('customers.view')) return;
           const doc = db.prepare('SELECT * FROM documents WHERE id=? AND user_id=?')
             .get(parseInt(seg[5], 10) || 0, row.id);
-          if (!doc || !fs.existsSync(doc.file_path)) return err(res, 404, 'الوثيقة غير موجودة');
+          const data = doc && doc.data ? Buffer.from(doc.data)
+            : (doc && doc.file_path && fs.existsSync(doc.file_path) ? fs.readFileSync(doc.file_path) : null);
+          if (!data) return err(res, 404, 'الوثيقة غير موجودة');
           audit('employee', emp.id, emp.username, 'document_view', row.id, 'ok', ip, { documentId: doc.id });
-          const data = fs.readFileSync(doc.file_path);
           res.writeHead(200, {
             'Content-Type': doc.mime || 'application/octet-stream', 'Content-Length': data.length,
             'Content-Disposition': 'inline', 'Access-Control-Allow-Origin': '*',
@@ -2493,7 +2517,7 @@ const server = http.createServer(async (req, res) => {
           del("DELETE FROM notifications WHERE audience='user' AND user_id=?");
           try { db.prepare("DELETE FROM sessions WHERE principal_type='user' AND principal_id=?").run(String(row.id)); } catch {}
           db.prepare('DELETE FROM users WHERE id=?').run(row.id);
-          for (const d of docs) { try { fs.unlinkSync(d.file_path); } catch {} }
+          for (const d of docs) { try { if (d.file_path) fs.unlinkSync(d.file_path); } catch {} }
           audit('employee', emp.id, emp.username, 'customer_delete', row.id, 'ok', ip,
             { fullName: row.full_name, mobile: row.mobile, customerNumber: row.customer_number });
           return send(res, 200, { ok: true, deleted: true });

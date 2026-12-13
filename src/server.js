@@ -945,12 +945,31 @@ const notificationItem = (n) => ({
   relatedId: n.related_id, data: n.data ? JSON.parse(n.data) : null,
   read: !!n.is_read, createdAt: n.created_at,
 });
-const adItem = (a) => ({
-  id: a.id, title: a.title, body: a.body, mediaType: a.media_type,
-  mediaUrl: a.media_url, linkUrl: a.link_url, placement: a.placement,
-  startsAt: a.starts_at, endsAt: a.ends_at, active: !!a.is_active,
-  priority: a.priority, createdAt: a.created_at, updatedAt: a.updated_at,
-});
+const inferMediaType = (url, fallback) => {
+  if (/\.(png|jpe?g|webp|gif)(\?|$)/i.test(url || '')) return 'image';
+  if (/\.(mp4|webm)(\?|$)/i.test(url || '')) return 'video';
+  return fallback || 'text';
+};
+// Local ad media lost before DB-backed storage must not ship as a broken
+// image URL: drop the URL (ad renders as text) until the owner re-uploads.
+const adMediaExists = (url) => {
+  const m = /^\/api\/public\/ads-media\/([A-Za-z0-9._-]+)$/.exec(url || '');
+  if (!m) return true;
+  try {
+    if (db.prepare('SELECT 1 FROM ad_media WHERE name=?').get(m[1])) return true;
+  } catch { /* table may not exist on very old DBs */ }
+  return fs.existsSync(path.join(DATA_DIR, 'ads-media', m[1]));
+};
+const adItem = (a) => {
+  const mediaUrl = adMediaExists(a.media_url) ? a.media_url : null;
+  return {
+    id: a.id, title: a.title, body: a.body,
+    mediaType: mediaUrl ? inferMediaType(mediaUrl, a.media_type) : 'text',
+    mediaUrl, linkUrl: a.link_url, placement: a.placement,
+    startsAt: a.starts_at, endsAt: a.ends_at, active: !!a.is_active,
+    priority: a.priority, createdAt: a.created_at, updatedAt: a.updated_at,
+  };
+};
 function ticketItem(t, withMessages) {
   const item = {
     id: t.id, userId: t.user_id, subject: t.subject, category: t.category,
@@ -2834,6 +2853,8 @@ const server = http.createServer(async (req, res) => {
           active: b.active !== undefined ? !!b.active : (base ? !!base.is_active : true),
           priority: b.priority !== undefined ? Number(b.priority) : (base ? base.priority : 0),
         };
+        // Admin may not send mediaType: infer it from the uploaded file URL.
+        if (ad.mediaUrl) ad.mediaType = inferMediaType(ad.mediaUrl, ad.mediaType);
         const urlOk = (u) => !u || /^https?:\/\//i.test(u) || /^\/api\/public\/ads-media\/[A-Za-z0-9._-]+$/.test(u);
         if (!ad.title || !['image', 'video', 'text'].includes(ad.mediaType) ||
             !['home', 'transfer_success'].includes(ad.placement) || // never login/password/bank-data screens

@@ -2,16 +2,17 @@
 # Service name wesal-server -> https://wesal-server.onrender.com
 # Deploy: Render Dashboard -> New -> Blueprint -> select this repo,
 # or New -> Web Service -> connect repo (build: empty, start below).
-# NOTE: free-tier disk is ephemeral — data/ (SQLite wesal.db + ID documents)
-# is lost on redeploy/restart. Fine for a presentation demo; use a persistent
-# disk or external storage before any real use.
+# Free-tier disk is ephemeral: SQLite DB is snapshotted to Backblaze B2
+# bucket wesal-backup (on mutation/boot/5min/SIGTERM) and restored on boot.
+# ID document files are NOT in the snapshot yet. Set the sync:false secrets
+# in the Render dashboard (and keep them here so Blueprint syncs don't wipe).
 services:
   - type: web
     name: wesal-server
     runtime: node
     plan: free
     buildCommand: ""
-    startCommand: node src/server.js
+    startCommand: node src/boot.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
@@ -20,3 +21,17 @@ services:
         value: "10000"
       - key: JWT_SECRET
         generateValue: true
+      - key: BACKUP_S3_ENDPOINT
+        value: https://s3.us-east-005.backblazeb2.com
+      - key: BACKUP_S3_BUCKET
+        value: wesal-backup
+      - key: BACKUP_S3_KEY
+        value: wesal-backup/wesal.db
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      # FCM push: upload Firebase service-account JSON as Render Secret File
+      # named exactly wesal-firebase-adminsdk.json (mounted at /etc/secrets/).
+      - key: FCM_SERVICE_ACCOUNT_PATH
+        value: /etc/secrets/wesal-firebase-adminsdk.json

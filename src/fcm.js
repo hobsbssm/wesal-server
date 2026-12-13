@@ -10,7 +10,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 
 const DEFAULT_SECRET_PATH = '/etc/secrets/wesal-firebase-adminsdk.json';
-const CHANNEL_ID = 'wesal_alerts';
+const CHANNEL_ID = 'wesal_alerts_v2';
 
 function loadCredentials(env) {
   try {

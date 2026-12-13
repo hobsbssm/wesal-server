@@ -28,6 +28,20 @@ fs.mkdirSync(DOC_DIR, { recursive: true });
 const WHATSAPP_URL = 'https://wa.me/967776343410'; // official, per spec — exact
 const CURRENCY = 'YER';
 const ACCOUNT_STATUSES = ['pending', 'verifying', 'approved', 'rejected', 'suspended', 'needs_data'];
+
+function amountWords(v){const n=Math.round(v);if(!n)return 'صفر';
+const ones=['','واحد','اثنان','ثلاثة','أربعة','خمسة','ستة','سبعة','ثمانية','تسعة','عشرة','أحد عشر','اثنا عشر','ثلاثة عشر','أربعة عشر','خمسة عشر','ستة عشر','سبعة عشر','ثمانية عشر','تسعة عشر'];
+const tens=['','','عشرون','ثلاثون','أربعون','خمسون','ستون','سبعون','ثمانون','تسعون'];
+const hund=['','مائة','مائتان','ثلاثمائة','أربعمائة','خمسمائة','ستمائة','سبعمائة','ثمانمائة','تسعمائة'];
+const u=x=>{const p=[];const h=Math.floor(x/100),r=x%100;if(h)p.push(hund[h]);
+if(r>=1&&r<=19)p.push(ones[r]);else if(r>=20){const t=tens[Math.floor(r/10)],o=ones[r%10];p.push(o?o+' و'+t:t);}return p.join(' و');};
+const sc=(x,one,two,few,many)=>x===1?one:x===2?two:x>=3&&x<=10?u(x)+' '+few:u(x)+' '+many;
+const p=[];const b=Math.floor(n/1e9),m=Math.floor(n/1e6)%1000,th=Math.floor(n/1000)%1000,r=n%1000;
+if(b)p.push(sc(b,'مليار','ملياران','مليارات','مليارًا'));
+if(m)p.push(sc(m,'مليون','مليونان','ملايين','مليونًا'));
+if(th)p.push(sc(th,'ألف','ألفان','آلاف','ألفًا'));
+if(r)p.push(u(r));return p.join(' و');}
+
 const TRANSFER_STATUSES = ['submitted', 'under_review', 'approved', 'executing', 'completed', 'rejected', 'failed', 'cancelled'];
 // Must cover every action the admin app offers (Transfers.kt), incl.
 // submitted->approved (اعتماد مباشرة) and failed->executing (إعادة محاولة).
@@ -1212,7 +1226,7 @@ async function changeTransferStatus(t, next, actorType, actorId, actorName, note
     .run(t.id, t.status, next, actorType, actorId == null ? null : String(actorId), actorName || null, note || null, now());
   const label = TRANSFER_LABELS[next] || next;
   notify('user', t.user_id, 'transfer_status', label,
-    `${label} ${t.reference}: ${t.amount} YER إلى ${t.beneficiary_name}. الرسوم: ${t.fee} YER، الإجمالي: ${t.total} YER.` +
+    `${label} ${t.reference}: ${t.amount} ر.ي (${amountWords(t.amount)} ريال يمني) إلى ${t.beneficiary_name}. الرسوم: ${t.fee} ر.ي، الإجمالي: ${t.total} ر.ي (${amountWords(t.total)} ريال يمني).` +
     (next === 'completed' ? ' الإيصال الرسمي مع رمز QR متاح الآن.' : '') +
     (note ? ` ملاحظة: ${note}` : ''),
     t.id, { transferId: t.id, reference: t.reference, status: next });

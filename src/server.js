@@ -3456,11 +3456,42 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Persist every FCM result so health survives redeploys (last:null hid failures).
+const _sendToTokens = fcm.sendToTokens.bind(fcm);
+fcm.sendToTokens = async (...args) => {
+  const r = await _sendToTokens(...args);
+  try { setSetting('push_last', JSON.stringify({ at: now(), ...r })); } catch { /* ignore */ }
+  return r;
+};
+fcm.getLastResult = () => getJsonSetting('push_last', null);
+
 function start(port) {
   const p = port || PORT;
   if (!server.listening) {
     server.listen(p, () => {
       console.log(`wesal-server v${VERSION} listening on :${p} (demo, data: ${DATA_DIR})`);
+      // Boot self-test (max once/30min): proves closed-app push end-to-end and
+      // records the exact FCM error in health if it fails.
+      setTimeout(async () => {
+        try {
+          const last = Number(getSetting('push_boot_test_at', '0')) || 0;
+          if (Date.now() - last < 30 * 60 * 1000) return;
+          const tokens = [
+            ...db.prepare('SELECT token FROM device_tokens WHERE length(token)>40').all(),
+            ...db.prepare('SELECT token FROM employee_device_tokens WHERE length(token)>40').all(),
+          ].map((r) => r.token);
+          if (!tokens.length || !fcm.configured()) return;
+          setSetting('push_boot_test_at', String(Date.now()));
+          await fcm.sendToTokens(tokens, {
+            title: 'وصال — إشعار تجريبي',
+            body: 'إشعارات وصال تعمل حتى والتطبيق مقفل',
+            data: { type: 'test' },
+          }, (dead) => {
+            db.prepare('DELETE FROM device_tokens WHERE token=?').run(dead);
+            db.prepare('DELETE FROM employee_device_tokens WHERE token=?').run(dead);
+          });
+        } catch (e) { console.error('[fcm] boot self-test', e.message); }
+      }, 8000).unref?.();
     });
   }
   return server;

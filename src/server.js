@@ -2143,8 +2143,9 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, pushConfigured: fcm.configured() });
       }
       if (method === 'POST' && pathname === '/api/admin/notifications/test-push') {
-        const tokens = db.prepare('SELECT token FROM employee_device_tokens WHERE length(token)>40')
-          .all().map((r) => r.token);
+        const tokens = db.prepare(
+          'SELECT token FROM employee_device_tokens WHERE employee_id=? AND length(token)>40')
+          .all(emp.id).map((r) => r.token);
         const result = await fcm.sendToTokens(tokens, {
           title: 'وصال — إشعار تجريبي',
           body: 'هذا إشعار تجريبي من لوحة إدارة وصال',

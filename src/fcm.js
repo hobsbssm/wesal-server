@@ -137,7 +137,7 @@ function createFcm({ env = process.env, fetchImpl = fetch, logger = console } = 
     return finish();
   }
 
-  return { configured, sendToTokens, getLastResult: () => lastResult, CHANNEL_ID };
+  return { configured, sendToTokens, getLastResult: () => lastResult, CHANNEL_ID, keyInfo: () => creds ? { len: creds.private_key.length, begin: creds.private_key.includes('BEGIN'), lines: creds.private_key.split('\n').length } : null };
 }
 
 module.exports = { createFcm, CHANNEL_ID, DEFAULT_SECRET_PATH };

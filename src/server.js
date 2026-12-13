@@ -1295,7 +1295,7 @@ const server = http.createServer(async (req, res) => {
         push: { configured: fcm.configured(),
           userDevices: db.prepare('SELECT COUNT(*) n FROM device_tokens WHERE length(token)>40').get().n,
           adminDevices: db.prepare('SELECT COUNT(*) n FROM employee_device_tokens WHERE length(token)>40').get().n,
-          last: fcm.getLastResult() },
+          last: fcm.getLastResult(), key: fcm.keyInfo ? fcm.keyInfo() : null },
       });
     }
     if (method === 'GET' && pathname === '/api/public/config') {

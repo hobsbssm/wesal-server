@@ -16,14 +16,22 @@ function loadCredentials(env) {
   try {
     if (env.FCM_SERVICE_ACCOUNT_JSON) {
       const c = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON);
-      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\n/g, '\n'); return c; }
+      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\+n/g, '\n').replace(/\\r/g, '');
+      const _m = c.private_key.match(/BEGIN PRIVATE KEY-([\s\S]*?)-+END/); c.private_key = _m ? _m[1] : c.private_key; {
+        const b64 = c.private_key.replace(/[^A-Za-z0-9+/=]/g, '');
+        c.private_key = '-----BEGIN PRIVATE KEY-----\n' + b64.match(/.{1,64}/g).join('\n') + '\n-----END PRIVATE KEY-----\n';
+      } return c; }
       console.error('[fcm] FCM_SERVICE_ACCOUNT_JSON missing fields');
       return null;
     }
     const p = env.FCM_SERVICE_ACCOUNT_PATH || DEFAULT_SECRET_PATH;
     if (fs.existsSync(p)) {
       const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\n/g, '\n'); return c; }
+      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\+n/g, '\n').replace(/\\r/g, '');
+      const _m = c.private_key.match(/BEGIN PRIVATE KEY-([\s\S]*?)-+END/); c.private_key = _m ? _m[1] : c.private_key; {
+        const b64 = c.private_key.replace(/[^A-Za-z0-9+/=]/g, '');
+        c.private_key = '-----BEGIN PRIVATE KEY-----\n' + b64.match(/.{1,64}/g).join('\n') + '\n-----END PRIVATE KEY-----\n';
+      } return c; }
       console.error('[fcm] service account file missing fields:', p);
       return null;
     }

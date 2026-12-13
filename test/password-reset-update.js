@@ -79,6 +79,17 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     check('flag cleared after reset', !!cust2 && cust2.passwordResetRequested === false, cust2);
 
     // ----- forced update: admin adds ONLY a link -----
+    // Owner pastes the 1.0.10 link and does not know the internal code
+    // (even a wrong typed code must not lock people already on 1.0.10):
+    // server derives version 1.0.10 + code 11 from the filename itself.
+    r = await call('PUT', '/api/admin/app-version',
+      { updateUrl: 'https://example.com/wesal-1.0.10.apk', latestVersionCode: 99 }, admin);
+    check('save 1.0.10 link ok', r.status === 200, r.json);
+    r = await call('GET', '/api/public/config');
+    check('link filename wins: version 1.0.10, code exactly 11, forced',
+      r.json.appVersion.latestVersion === '1.0.10' &&
+      r.json.appVersion.latestVersionCode === 11 &&
+      r.json.appVersion.forceUpdate === true, r.json.appVersion);
     r = await call('PUT', '/api/admin/app-version',
       { updateUrl: 'https://example.com/wesal-1.0.11.apk' }, admin);
     check('save link-only ok', r.status === 200, r.json);

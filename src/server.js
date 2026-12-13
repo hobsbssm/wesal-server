@@ -369,19 +369,39 @@ const appVersionInfo = () => {
 
 // Saving app-version settings. Rule (owner, 2026-12-14): adding an update
 // download link locks the customer app for everyone until they update.
-// So a non-empty link forces forceUpdate, and a NEW link bumps the latest
-// version code past what installed clients report (so even pasting only a
-// link, without touching version fields, locks older clients; clients on
-// the new build have a higher code and are not locked).
+// The owner only pastes the link — he should never have to know the
+// internal version code («وش الكود مافهمت؟؟»). So when the link filename
+// carries the version (…/wesal-1.0.10.apk), the server derives BOTH the
+// version name and its code from the link itself, overriding whatever was
+// typed in the version/code fields. That locks older clients while clients
+// already on that exact build (code equal, not lower) stay unlocked.
+// Code scheme so far: 1.0.x shipped with code x+1 (1.0.10 = 11). Add any
+// future non-1.0.x release to this registry when it is built.
+const KNOWN_VERSION_CODES = { '1.0.10': 11 };
+const CURRENT_CLIENT_CODE = 11; // newest customer build delivered; bump per release
+function versionFromUpdateUrl(updateUrl) {
+  const m = /wesal-(\d+)\.(\d+)\.(\d+)\.apk(?:[?#]|$)/i.exec(updateUrl || '');
+  if (!m) return null;
+  const name = `${m[1]}.${m[2]}.${m[3]}`;
+  const code = KNOWN_VERSION_CODES[name] ??
+    (m[1] === '1' && m[2] === '0' ? parseInt(m[3], 10) + 1 : null);
+  return code ? { name, code } : null;
+}
 function saveAppVersion(v) {
   const cur = appVersionInfo();
   const updateUrl = str(v.updateUrl, 1000).trim();
+  const fromLink = updateUrl ? versionFromUpdateUrl(updateUrl) : null;
   let latestVersionCode = parseInt(v.latestVersionCode, 10) || cur.latestVersionCode || 1;
-  if (updateUrl && updateUrl !== cur.updateUrl && latestVersionCode <= (cur.latestVersionCode || 1)) {
-    latestVersionCode = Math.max(12, (cur.latestVersionCode || 1) + 1);
+  if (fromLink) {
+    latestVersionCode = fromLink.code;
+  } else if (updateUrl && updateUrl !== cur.updateUrl &&
+      latestVersionCode <= (cur.latestVersionCode || 1)) {
+    // Unparseable link: still lock everyone below the newest known build.
+    latestVersionCode = Math.max(CURRENT_CLIENT_CODE + 1, (cur.latestVersionCode || 1) + 1);
   }
   const saved = {
-    latestVersion: str(v.latestVersion, 32) || cur.latestVersion || '1.0.0',
+    latestVersion: fromLink ? fromLink.name
+      : (str(v.latestVersion, 32) || cur.latestVersion || '1.0.0'),
     latestVersionCode,
     minVersion: str(v.minVersion, 32) || cur.minVersion || '1.0.0',
     minVersionCode: parseInt(v.minVersionCode, 10) || cur.minVersionCode || 1,

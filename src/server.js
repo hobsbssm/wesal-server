@@ -1292,7 +1292,7 @@ const server = http.createServer(async (req, res) => {
       const t = now();
       let rows = db.prepare(`SELECT * FROM ads WHERE is_active=1
         AND (starts_at IS NULL OR starts_at<=?) AND (ends_at IS NULL OR ends_at>=?)
-        ORDER BY priority DESC, id DESC`).all(t, t);
+        ORDER BY priority DESC, id ASC`).all(t, t);
       if (placement) rows = rows.filter((a) => a.placement === placement);
       return send(res, 200, { items: rows.map(adItem) });
     }

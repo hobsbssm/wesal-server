@@ -56,6 +56,8 @@ const LOCKOUT_FAILS = 5;
 const LOCKOUT_MS = 15 * 60 * 1000;
 const ACTIVATION_TTL_MS = 24 * 60 * 60 * 1000; // short-lived
 const ACTIVATION_MAX_ATTEMPTS = 5;
+const PHONE_VERIFY_TTL_MS = 10 * 60 * 1000;
+const PHONE_VERIFY_MAX_ATTEMPTS = 5;
 const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const EMPLOYEE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
@@ -85,6 +87,8 @@ CREATE TABLE IF NOT EXISTS users(
   status_reason TEXT,
   customer_number TEXT UNIQUE,
   activated INTEGER NOT NULL DEFAULT 0,
+  phone_verified INTEGER NOT NULL DEFAULT 0,
+  phone_verify_requested_at TEXT,
   token_version INTEGER NOT NULL DEFAULT 1,
   failed_logins INTEGER NOT NULL DEFAULT 0,
   locked_until INTEGER NOT NULL DEFAULT 0,
@@ -251,6 +255,12 @@ CREATE INDEX IF NOT EXISTS idx_activation_user ON activation_codes(user_id, id D
   if (!cols.includes('bank_reference')) db.exec('ALTER TABLE transfers ADD COLUMN bank_reference TEXT');
   if (!cols.includes('bank_mode')) db.exec('ALTER TABLE transfers ADD COLUMN bank_mode TEXT');
 }
+// Migration for pre-existing DBs: phone verification (before account approval).
+{
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('phone_verified')) db.exec('ALTER TABLE users ADD COLUMN phone_verified INTEGER DEFAULT 0');
+  if (!cols.includes('phone_verify_requested_at')) db.exec('ALTER TABLE users ADD COLUMN phone_verify_requested_at TEXT');
+}
 // Encryption key for bank account numbers / webhook secrets at rest.
 // WESAL_DATA_KEY in production; derived dev key (with warning) otherwise.
 const DATA_KEY = bank.getDataKey().key;
@@ -273,10 +283,18 @@ function getJsonSetting(key, def) {
   catch { return def; }
 }
 const maintenance = () => ({ enabled: false, message: 'الخدمة متوقفة مؤقتًا للصيانة', ...getJsonSetting('maintenance', {}) });
-const appVersionInfo = () => ({
-  latestVersion: '1.0.0', minVersion: '1.0.0', forceUpdate: false,
-  updateUrl: '', message: '', ...getJsonSetting('app_version', {}),
-});
+const appVersionInfo = () => {
+  const v = {
+    latestVersion: '1.0.0', latestVersionCode: 1, minVersion: '1.0.0', minVersionCode: 1,
+    forceUpdate: false, updateUrl: '', message: '', releaseNotes: '',
+    ...getJsonSetting('app_version', {}),
+  };
+  // aliases the admin app reads
+  v.forced = !!v.forceUpdate;
+  if (!v.releaseNotes) v.releaseNotes = v.message || '';
+  if (!v.message) v.message = v.releaseNotes || '';
+  return v;
+};
 
 // JWT secret: env, or generated once and persisted in DB (never in source).
 let JWT_SECRET = process.env.JWT_SECRET || '';
@@ -526,7 +544,8 @@ const bankItem = (b) => ({
 });
 const feeRuleItem = (r) => ({
   id: r.id, name: r.name, fromBankId: r.from_bank_id, toBankId: r.to_bank_id,
-  amountMin: r.amount_min, amountMax: r.amount_max, fixedFee: r.fixed_fee,
+  amountMin: r.amount_min, amountMax: r.amount_max,
+  minAmount: r.amount_min, maxAmount: r.amount_max, fixedFee: r.fixed_fee,
   percent: r.percent, minFee: r.min_fee, maxFee: r.max_fee,
   priority: r.priority, active: !!r.is_active,
   createdAt: r.created_at, updatedAt: r.updated_at,
@@ -742,10 +761,29 @@ const isLocked = (row) => row && row.locked_until > Date.now();
 const lockSeconds = (row) => Math.max(1, Math.ceil((row.locked_until - Date.now()) / 1000));
 
 // ---------- serializers ----------
+// Phone verification state: pending only while a live (unused, unrevoked,
+// unexpired) phone_verification code exists for an unverified customer whose
+// verification was requested by an admin.
+function phoneVerificationState(u) {
+  const phoneVerified = !!u.phone_verified;
+  let live = null;
+  if (!phoneVerified && u.phone_verify_requested_at) {
+    live = db.prepare(`SELECT expires_at FROM activation_codes
+                       WHERE user_id=? AND purpose='phone_verification'
+                         AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?
+                       ORDER BY id DESC LIMIT 1`).get(u.id, Date.now()) || null;
+  }
+  return {
+    phoneVerified,
+    phoneVerificationPending: !!live,
+    phoneVerificationExpiresAt: live ? new Date(live.expires_at).toISOString() : null,
+  };
+}
 const publicUser = (u) => ({
   id: u.id, fullName: u.full_name, mobile: u.mobile, username: u.username,
   customerNumber: u.customer_number || null, status: u.status, accountStatus: u.status,
   statusReason: u.status_reason || null, activated: !!u.activated,
+  ...phoneVerificationState(u),
   createdAt: u.created_at, lastLoginAt: u.last_login_at || null,
 });
 const employeeItem = (e) => ({
@@ -829,14 +867,19 @@ function ticketItem(t, withMessages) {
 }
 
 // ---------- activation codes (hashed, short-lived, single-use) ----------
-function issueActivationCode(userId, createdBy) {
-  db.prepare('UPDATE activation_codes SET revoked_at=? WHERE user_id=? AND used_at IS NULL AND revoked_at IS NULL')
-    .run(now(), userId);
+// Purpose-aware: 'account_activation' (24 h) vs 'phone_verification' (10 min).
+// Issuing a code revokes only prior unused codes of the SAME purpose, so a
+// phone code never kills an activation code and vice versa.
+function issueActivationCode(userId, createdBy, purpose) {
+  const p = purpose === 'phone_verification' ? 'phone_verification' : 'account_activation';
+  db.prepare(`UPDATE activation_codes SET revoked_at=?
+              WHERE user_id=? AND purpose=? AND used_at IS NULL AND revoked_at IS NULL`)
+    .run(now(), userId, p);
   const code = String(crypto.randomInt(100000, 1000000));
-  const expiresAt = Date.now() + ACTIVATION_TTL_MS;
+  const expiresAt = Date.now() + (p === 'phone_verification' ? PHONE_VERIFY_TTL_MS : ACTIVATION_TTL_MS);
   db.prepare(`INSERT INTO activation_codes(user_id,code_hash,purpose,expires_at,created_by,created_at)
-              VALUES(?,?,'account_activation',?,?,?)`)
-    .run(userId, hashPassword(code), expiresAt, createdBy || null, now());
+              VALUES(?,?,?,?,?,?)`)
+    .run(userId, hashPassword(code), p, expiresAt, createdBy || null, now());
   return { code, expiresAt: new Date(expiresAt).toISOString() };
 }
 
@@ -1094,8 +1137,19 @@ const server = http.createServer(async (req, res) => {
   const ip = clientIp(req);
   try {
     const url = new URL(req.url, 'http://localhost');
-    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    let pathname = url.pathname.replace(/\/+$/, '') || '/';
     const method = req.method;
+    // Compatibility aliases: shipped apps use these spellings; canonical
+    // routes below keep one implementation (fixes «المسار غير موجود»).
+    pathname = pathname
+      .replace(/^\/api\/admin\/fees(?=\/|$)/, '/api/admin/fee-rules')
+      .replace(/^\/api\/admin\/broadcast$/, '/api/admin/broadcasts')
+      .replace(/^\/api\/admin\/support-tickets(?=\/|$)/, '/api/admin/support/tickets')
+      .replace(/^\/api\/user\/tickets(?=\/|$)/, '/api/user/support/tickets')
+      .replace(/^\/api\/user\/security\/(sessions|change-password|logout-all)$/, '/api/user/$1')
+      .replace(/^\/api\/user\/device-token$/, '/api/user/device-tokens')
+      .replace(/^\/api\/user\/transfers\/quote$/, '/api/user/fee-quote')
+      .replace(/(\/support\/tickets\/\d+)\/reply$/, '$1/messages');
     if (method === 'OPTIONS') { send(res, 204, {}); return; }
     const seg = pathname.split('/').filter(Boolean);
 
@@ -1214,9 +1268,74 @@ const server = http.createServer(async (req, res) => {
         status: row.status, accountStatus: row.status,
         statusReason: row.status_reason || null, whatsappUrl: WHATSAPP_URL,
         hasDocument: !!db.prepare('SELECT id FROM documents WHERE user_id=? LIMIT 1').get(row.id),
+        ...phoneVerificationState(row),
       };
       if (row.status === 'approved' && row.customer_number) out.customerNumber = row.customer_number;
       return send(res, 200, out);
+    }
+
+    // POST /api/public/register/:requestId/phone-verification/verify {code}
+    if (method === 'POST' && seg.length === 6 && seg[0] === 'api' && seg[1] === 'public' &&
+        seg[2] === 'register' && seg[4] === 'phone-verification' && seg[5] === 'verify') {
+      if (rateLimited('phone-verify', ip + ':' + seg[3], 30, 15 * 60 * 1000)) {
+        return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
+      }
+      const row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
+      if (!row) return err(res, 404, 'طلب التسجيل غير موجود');
+      if (row.phone_verified) {
+        return err(res, 409, 'رقم جوالك موثّق مسبقًا', { phoneVerified: true, phoneVerificationPending: false });
+      }
+      const b = await readJson(req);
+      const code = str(b.code || b.verificationCode, 16);
+      if (!/^\d{6}$/.test(code)) return err(res, 400, 'أدخل كود التحقق المكوّن من 6 أرقام');
+      const rec = db.prepare(`SELECT * FROM activation_codes
+                              WHERE user_id=? AND purpose='phone_verification'
+                                AND used_at IS NULL AND revoked_at IS NULL
+                              ORDER BY id DESC LIMIT 1`).get(row.id);
+      if (!rec) return err(res, 400, 'لا يوجد كود تحقق فعّال، اطلب إعادة الإرسال');
+      if (rec.expires_at < Date.now()) {
+        return err(res, 410, 'انتهت صلاحية كود التحقق، اطلب إعادة الإرسال');
+      }
+      if (rec.attempts >= PHONE_VERIFY_MAX_ATTEMPTS) {
+        return err(res, 429, 'تجاوزت عدد محاولات التحقق، اطلب كودًا جديدًا');
+      }
+      if (!verifyPassword(code, rec.code_hash)) {
+        db.prepare('UPDATE activation_codes SET attempts=attempts+1 WHERE id=?').run(rec.id);
+        audit('public', row.id, row.full_name, 'phone_verification_verify', row.username, 'bad_code', ip,
+          { attempts: rec.attempts + 1 });
+        return err(res, 401, 'كود التحقق غير صحيح',
+          { attemptsRemaining: Math.max(0, PHONE_VERIFY_MAX_ATTEMPTS - (rec.attempts + 1)) });
+      }
+      db.prepare('UPDATE activation_codes SET used_at=? WHERE id=?').run(now(), rec.id);
+      db.prepare('UPDATE users SET phone_verified=1, updated_at=? WHERE id=?').run(now(), row.id);
+      notify('admin', null, 'phone_verified', 'تم التحقق من رقم الجوال',
+        `تحقق ${row.full_name} (${row.mobile}) من رقم جواله، بانتظار تفعيل الحساب`, row.id);
+      audit('public', row.id, row.full_name, 'phone_verification_verify', row.username, 'ok', ip);
+      return send(res, 200, {
+        ok: true, phoneVerified: true, phoneVerificationPending: false,
+        message: 'تم التحقق من رقمك، انتظر تفعيل حسابك',
+      });
+    }
+
+    // POST /api/public/register/:requestId/phone-verification/resend
+    // No code is returned here: the admin regenerates and sends it via WhatsApp.
+    if (method === 'POST' && seg.length === 6 && seg[0] === 'api' && seg[1] === 'public' &&
+        seg[2] === 'register' && seg[4] === 'phone-verification' && seg[5] === 'resend') {
+      const row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
+      if (!row) return err(res, 404, 'طلب التسجيل غير موجود');
+      if (row.phone_verified) {
+        return err(res, 409, 'رقم جوالك موثّق مسبقًا', { phoneVerified: true, phoneVerificationPending: false });
+      }
+      if (rateLimited('phone-resend', row.id, 3, 60 * 60 * 1000)) {
+        return err(res, 429, 'طلبت إعادة الإرسال كثيرًا، حاول بعد ساعة');
+      }
+      notify('admin', null, 'phone_verification_resend', 'طلب إعادة إرسال كود التحقق',
+        `طلب ${row.full_name} (${row.mobile}) إعادة إرسال كود التحقق من رقم الجوال`, row.id);
+      audit('public', row.id, row.full_name, 'phone_verification_resend', row.username, 'ok', ip);
+      return send(res, 200, {
+        ok: true, phoneVerified: false,
+        message: 'تم إرسال طلبك إلى الإدارة، سيصلك كود تحقق جديد عبر واتساب قريبًا',
+      });
     }
 
     if (method === 'POST' && pathname === '/api/public/activate') {
@@ -1233,7 +1352,9 @@ const server = http.createServer(async (req, res) => {
         : db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(identifier);
       if (!row || row.status !== 'approved') return err(res, 404, 'لا يوجد حساب معتمد لهذا المستخدم');
       if (row.activated) return err(res, 409, 'الحساب مفعّل مسبقًا، سجّل الدخول');
-      const rec = db.prepare(`SELECT * FROM activation_codes WHERE user_id=? AND used_at IS NULL AND revoked_at IS NULL
+      const rec = db.prepare(`SELECT * FROM activation_codes
+                              WHERE user_id=? AND purpose='account_activation'
+                                AND used_at IS NULL AND revoked_at IS NULL
                               ORDER BY id DESC LIMIT 1`).get(row.id);
       if (!rec || rec.expires_at < Date.now()) {
         return err(res, 410, 'انتهت صلاحية رمز التفعيل، تواصل مع الإدارة لإصدار رمز جديد');
@@ -2004,6 +2125,34 @@ const server = http.createServer(async (req, res) => {
           audit('employee', emp.id, emp.username, 'customer_note', row.id, 'ok', ip);
           return send(res, 201, { ok: true });
         }
+        // POST /api/admin/customers/:id/phone-verification — issue a 6-digit
+        // phone code (10 min) BEFORE account approval; admin sends it via
+        // the returned WhatsApp link. Code shown once here, stored hashed.
+        if (method === 'POST' && seg.length === 5 && seg[4] === 'phone-verification') {
+          if (!hasPerm(emp, 'customers.review') && !hasPerm(emp, 'activation.manage')) {
+            return err(res, 403, 'ليس لديك صلاحية تنفيذ هذا الإجراء',
+              { code: 'FORBIDDEN', permission: 'customers.review', role: emp.role });
+          }
+          if (row.phone_verified) {
+            return err(res, 409, 'رقم جوال العميل موثّق مسبقًا', { phoneVerified: true });
+          }
+          if (!['pending', 'verifying', 'needs_data', 'approved'].includes(row.status)) {
+            return err(res, 409, 'لا يمكن إصدار كود تحقق لهذا العميل في حالته الحالية',
+              { accountStatus: row.status });
+          }
+          const issued = issueActivationCode(row.id, emp.username, 'phone_verification');
+          db.prepare('UPDATE users SET phone_verify_requested_at=?, updated_at=? WHERE id=?')
+            .run(now(), now(), row.id);
+          notify('user', row.id, 'phone_verification', 'تحقق من رقم جوالك',
+            'سيصلك كود التحقق من رقم جوالك عبر واتساب، أدخله في التطبيق خلال 10 دقائق.', row.id);
+          audit('employee', emp.id, emp.username, 'phone_verification_issue', row.id, 'ok', ip);
+          const message = `كود تفعيل تطبيق وصال: ${issued.code}`;
+          return send(res, 200, {
+            ok: true, code: issued.code,
+            whatsappLink: `https://wa.me/${row.mobile.replace(/\D/g, '')}?text=${encodeURIComponent(message)}`,
+            expiresAt: issued.expiresAt, phoneVerified: false, phoneVerificationPending: true,
+          });
+        }
         // status change / approve / reject / suspend / needs-data / verifying
         const statusAction = seg.length === 5
           ? { status: null, approve: 'approved', reject: 'rejected', suspend: 'suspended',
@@ -2075,6 +2224,16 @@ const server = http.createServer(async (req, res) => {
           items: rows.slice(0, 200).map((t) => transferItem(t, { user: true })),
           reconciliation, currency: CURRENCY,
         });
+      }
+      if (method === 'GET' && pathname === '/api/admin/transfers/reconciliation') {
+        if (need('transfers.view')) return;
+        const reconciliation = {};
+        for (const s of TRANSFER_STATUSES) {
+          const r = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(amount),0) amount, COALESCE(SUM(fee),0) fees, COALESCE(SUM(total),0) total
+                                FROM transfers WHERE status=?`).get(s);
+          reconciliation[s] = { count: r.n, amount: round2(r.amount), fees: round2(r.fees), total: round2(r.total) };
+        }
+        return send(res, 200, { reconciliation, ...reconciliation, currency: CURRENCY });
       }
       if (seg.length >= 4 && seg[2] === 'transfers') {
         const t = db.prepare('SELECT * FROM transfers WHERE id=?').get(parseInt(seg[3], 10) || 0);
@@ -2330,8 +2489,8 @@ const server = http.createServer(async (req, res) => {
           name: b.name !== undefined ? str(b.name, 100) : (base ? base.name : ''),
           fromBankId: b.fromBankId !== undefined ? (b.fromBankId || null) : (base ? base.from_bank_id : null),
           toBankId: b.toBankId !== undefined ? (b.toBankId || null) : (base ? base.to_bank_id : null),
-          amountMin: num(b.amountMin, base ? base.amount_min : 0),
-          amountMax: num(b.amountMax, base ? base.amount_max : null),
+          amountMin: num(b.amountMin !== undefined ? b.amountMin : b.minAmount, base ? base.amount_min : 0),
+          amountMax: num(b.amountMax !== undefined ? b.amountMax : b.maxAmount, base ? base.amount_max : null),
           fixedFee: num(b.fixedFee, base ? base.fixed_fee : 0),
           percent: num(b.percent, base ? base.percent : 0),
           minFee: num(b.minFee, base ? base.min_fee : 0),
@@ -2542,6 +2701,19 @@ const server = http.createServer(async (req, res) => {
         audit('employee', emp.id, emp.username, 'employee_create', username, role, ip);
         return send(res, 201, employeeItem(db.prepare('SELECT * FROM employees WHERE id=?').get(info.lastInsertRowid)));
       }
+      if (method === 'POST' && seg.length === 5 && seg[2] === 'employees' && seg[4] === 'reset-password') {
+        if (need('employees.manage')) return;
+        const target = db.prepare('SELECT * FROM employees WHERE id=?').get(parseInt(seg[3], 10) || 0);
+        if (!target) return err(res, 404, 'الموظف غير موجود');
+        const b = await readJson(req);
+        const pw = b.newPassword || b.password;
+        if (!strongPassword(pw)) return err(res, 400, STRONG_MSG);
+        db.prepare('UPDATE employees SET password_hash=?, must_change_password=1, token_version=token_version+1, updated_at=? WHERE id=?')
+          .run(hashPassword(pw), now(), target.id);
+        revokeAllSessions('employee', target.id);
+        audit('employee', emp.id, emp.username, 'employee_reset_password', target.username, 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
       if (seg.length === 4 && seg[2] === 'employees' && (method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
         if (need('employees.manage')) return;
         const target = db.prepare('SELECT * FROM employees WHERE id=?').get(parseInt(seg[3], 10) || 0);
@@ -2610,6 +2782,39 @@ const server = http.createServer(async (req, res) => {
           whatsappLink: `https://wa.me/${user.mobile.replace('+', '')}?text=${encodeURIComponent(message)}`,
         });
       }
+      if (method === 'POST' && pathname === '/api/admin/activation-codes/reissue') {
+        if (need('activation.manage')) return;
+        const b = await readJson(req);
+        let user = null;
+        const idRef = b.userId || b.customerId;
+        if (idRef) user = db.prepare('SELECT * FROM users WHERE id=? OR customer_number=? OR username=? COLLATE NOCASE')
+          .get(parseInt(idRef, 10) || 0, String(idRef), String(idRef));
+        if (!user && b.mobile) {
+          const m = normalizeMobile(String(b.mobile));
+          if (m) user = db.prepare('SELECT * FROM users WHERE mobile=?').get(m);
+        }
+        if (!user) return err(res, 404, 'العميل غير موجود');
+        if (user.status !== 'approved') return err(res, 409, 'لا يمكن إصدار رمز تفعيل قبل اعتماد الحساب');
+        if (user.activated) return err(res, 409, 'الحساب مفعّل مسبقًا');
+        const activation = issueActivationCode(user.id, emp.username);
+        audit('employee', emp.id, emp.username, 'activation_reissue', user.username, 'ok', ip);
+        const message =
+          `مرحبًا ${user.full_name}، رمز تفعيل حسابك في وصال: ${activation.code}\n` +
+          'الرمز صالح 24 ساعة. لا تشاركه مع أي شخص.';
+        return send(res, 201, {
+          ok: true, activationCode: activation.code, code: activation.code,
+          activationExpiresAt: activation.expiresAt, customerNumber: user.customer_number,
+          whatsappLink: `https://wa.me/${user.mobile.replace('+', '')}?text=${encodeURIComponent(message)}`,
+        });
+      }
+      if (method === 'POST' && seg.length === 5 && seg[2] === 'activation-codes' && seg[4] === 'revoke') {
+        if (need('activation.manage')) return;
+        const rec = db.prepare('SELECT * FROM activation_codes WHERE id=?').get(parseInt(seg[3], 10) || 0);
+        if (!rec) return err(res, 404, 'رمز التفعيل غير موجود');
+        db.prepare('UPDATE activation_codes SET revoked_at=? WHERE id=? AND used_at IS NULL').run(now(), rec.id);
+        audit('employee', emp.id, emp.username, 'activation_revoke', String(rec.id), 'ok', ip);
+        return send(res, 200, { ok: true });
+      }
       if (method === 'DELETE' && seg.length === 4 && seg[2] === 'activation-codes') {
         if (need('activation.manage')) return;
         const rec = db.prepare('SELECT * FROM activation_codes WHERE id=?').get(parseInt(seg[3], 10) || 0);
@@ -2647,7 +2852,10 @@ const server = http.createServer(async (req, res) => {
         }
         audit('employee', emp.id, emp.username, 'broadcast', String(info.lastInsertRowid), audience, ip,
           { recipients: recipients.length });
-        return send(res, 201, { ok: true, id: info.lastInsertRowid, recipientCount: recipients.length });
+        return send(res, 201, {
+          ok: true, id: info.lastInsertRowid,
+          recipientCount: recipients.length, recipients: recipients.length,
+        });
       }
 
       // ----- app version / maintenance settings -----
@@ -2672,17 +2880,92 @@ const server = http.createServer(async (req, res) => {
           const v = b.appVersion || {};
           setSetting('app_version', JSON.stringify({
             latestVersion: str(v.latestVersion, 32) || '1.0.0',
+            latestVersionCode: parseInt(v.latestVersionCode, 10) || 1,
             minVersion: str(v.minVersion, 32) || '1.0.0',
-            forceUpdate: !!v.forceUpdate,
+            minVersionCode: parseInt(v.minVersionCode, 10) || 1,
+            forceUpdate: !!(v.forceUpdate || v.forced),
             updateUrl: str(v.updateUrl, 1000),
-            message: str(v.message, 500),
+            message: str(v.message || v.releaseNotes, 500),
+            releaseNotes: str(v.releaseNotes || v.message, 500),
           }));
         }
         audit('employee', emp.id, emp.username, 'settings_update', 'settings', 'ok', ip);
         return send(res, 200, { ok: true, maintenance: maintenance(), appVersion: appVersionInfo() });
       }
 
+      // app updates center (admin app contract)
+      if (pathname === '/api/admin/app-version' && method === 'GET') {
+        if (need('settings.manage')) return;
+        return send(res, 200, { appVersion: appVersionInfo(), ...appVersionInfo() });
+      }
+      if (pathname === '/api/admin/app-version' && (method === 'PUT' || method === 'PATCH' || method === 'POST')) {
+        if (need('settings.manage')) return;
+        const v = await readJson(req);
+        setSetting('app_version', JSON.stringify({
+          latestVersion: str(v.latestVersion, 32) || '1.0.0',
+          latestVersionCode: parseInt(v.latestVersionCode, 10) || 1,
+          minVersion: str(v.minVersion, 32) || '1.0.0',
+          minVersionCode: parseInt(v.minVersionCode, 10) || 1,
+          forceUpdate: !!(v.forceUpdate || v.forced),
+          updateUrl: str(v.updateUrl, 1000),
+          message: str(v.message || v.releaseNotes, 500),
+          releaseNotes: str(v.releaseNotes || v.message, 500),
+        }));
+        audit('employee', emp.id, emp.username, 'app_version_update', 'app_version', 'ok', ip);
+        return send(res, 200, { ok: true, appVersion: appVersionInfo() });
+      }
+
       // ----- reports CSV / Excel(xlsx) / PDF -----
+      if (method === 'GET' && pathname === '/api/admin/reports') {
+        // admin app contract: ?type=transfers|customers|fees|audit&format=csv|xlsx|pdf&from=&to=
+        if (need('reports.view')) return;
+        const type = url.searchParams.get('type') || 'transfers';
+        const format = (url.searchParams.get('format') || 'csv').toLowerCase();
+        const fromDate = url.searchParams.get('from'); const toDate = url.searchParams.get('to');
+        const inRange = (ts) => (!fromDate || ts >= fromDate) && (!toDate || ts <= toDate + 'T23:59:59.999Z');
+        let headers; let dataRows;
+        if (type === 'customers') {
+          headers = ['ID', 'Customer Number', 'Full Name', 'Username', 'Mobile', 'Status', 'Activated', 'Created At'];
+          dataRows = db.prepare('SELECT * FROM users ORDER BY id DESC LIMIT 5000').all()
+            .filter((u) => inRange(u.created_at))
+            .map((u) => [u.id, u.customer_number || '', u.full_name, u.username, u.mobile, u.status,
+              u.activated ? 'yes' : 'no', u.created_at]);
+        } else if (type === 'fees') {
+          headers = ['Reference', 'Date', 'Amount YER', 'Fee YER', 'Total YER', 'Status'];
+          dataRows = db.prepare('SELECT * FROM transfers ORDER BY id DESC LIMIT 5000').all()
+            .filter((t) => inRange(t.created_at))
+            .map((t) => [t.reference, t.created_at, t.amount, t.fee, t.total, t.status]);
+        } else if (type === 'audit') {
+          headers = ['ID', 'Date', 'Actor', 'Action', 'Target', 'Result'];
+          dataRows = db.prepare('SELECT * FROM audit_log ORDER BY id DESC LIMIT 5000').all()
+            .filter((a) => inRange(a.created_at))
+            .map((a) => [a.id, a.created_at, a.actor_name || '', a.action, a.target || '', a.result || '']);
+        } else {
+          headers = ['Reference', 'Date', 'Customer', 'Mobile', 'From Bank', 'From Account', 'To Bank', 'To Account',
+            'Beneficiary', 'Amount YER', 'Fee YER', 'Total YER', 'Status', 'Completed At'];
+          dataRows = db.prepare('SELECT * FROM transfers ORDER BY id DESC LIMIT 5000').all()
+            .filter((t) => inRange(t.created_at))
+            .map((t) => {
+              const u = db.prepare('SELECT full_name,mobile FROM users WHERE id=?').get(t.user_id) || {};
+              return [t.reference, t.created_at, u.full_name || '', u.mobile || '',
+                (bankById(t.from_bank_id) || {}).name_ar || t.from_bank_id, t.from_account,
+                (bankById(t.to_bank_id) || {}).name_ar || t.to_bank_id, t.to_account,
+                t.beneficiary_name, t.amount, t.fee, t.total, t.status, t.completed_at || ''];
+            });
+        }
+        audit('employee', emp.id, emp.username, 'report_export', `${type}.${format}`, 'ok', ip, { rows: dataRows.length });
+        if (format === 'xlsx') {
+          return sendFile(res, 200, buildXlsx(headers, dataRows),
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', `wesal-${type}.xlsx`);
+        }
+        if (format === 'pdf') {
+          const lines = [[`Generated: ${now()}`, 11, false], [`Rows: ${dataRows.length}`, 12, true], ['', 12, false],
+            ...dataRows.slice(0, 30).map((r) => [r.join('  |  '), 10, false])];
+          return sendFile(res, 200, buildPdf('WESAL', `${type} report - demo prototype`, lines),
+            'application/pdf', `wesal-${type}-report.pdf`);
+        }
+        return sendFile(res, 200, buildCsv(headers, dataRows), 'text/csv; charset=utf-8', `wesal-${type}.csv`);
+      }
       if (method === 'GET' && seg.length === 4 && seg[2] === 'reports' &&
           ['transfers.csv', 'transfers.xlsx', 'transfers.pdf', 'summary'].includes(seg[3])) {
         if (need('reports.view')) return;

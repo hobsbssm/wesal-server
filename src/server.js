@@ -367,6 +367,33 @@ const appVersionInfo = () => {
   return v;
 };
 
+// Saving app-version settings. Rule (owner, 2026-12-14): adding an update
+// download link locks the customer app for everyone until they update.
+// So a non-empty link forces forceUpdate, and a NEW link bumps the latest
+// version code past what installed clients report (so even pasting only a
+// link, without touching version fields, locks older clients; clients on
+// the new build have a higher code and are not locked).
+function saveAppVersion(v) {
+  const cur = appVersionInfo();
+  const updateUrl = str(v.updateUrl, 1000).trim();
+  let latestVersionCode = parseInt(v.latestVersionCode, 10) || cur.latestVersionCode || 1;
+  if (updateUrl && updateUrl !== cur.updateUrl && latestVersionCode <= (cur.latestVersionCode || 1)) {
+    latestVersionCode = Math.max(12, (cur.latestVersionCode || 1) + 1);
+  }
+  const saved = {
+    latestVersion: str(v.latestVersion, 32) || cur.latestVersion || '1.0.0',
+    latestVersionCode,
+    minVersion: str(v.minVersion, 32) || cur.minVersion || '1.0.0',
+    minVersionCode: parseInt(v.minVersionCode, 10) || cur.minVersionCode || 1,
+    forceUpdate: updateUrl ? true : !!(v.forceUpdate || v.forced),
+    updateUrl,
+    message: str(v.message || v.releaseNotes, 500),
+    releaseNotes: str(v.releaseNotes || v.message, 500),
+  };
+  setSetting('app_version', JSON.stringify(saved));
+  return appVersionInfo();
+}
+
 // JWT secret: env, or generated once and persisted in DB (never in source).
 let JWT_SECRET = process.env.JWT_SECRET || '';
 if (!JWT_SECRET) {
@@ -619,6 +646,9 @@ function normalizeMobile(input) {
   if (!/^7\d{8}$/.test(s)) return null;
   return '+967' + s;
 }
+// Arabic-Indic digits (٠١٢٣…) typed on Arabic keyboards -> ASCII.
+const normDigits = (s) => String(s ?? '').replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+  .replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
 const validUsername = (u) => typeof u === 'string' && /^[A-Za-z0-9_.\-]{3,30}$/.test(u);
 function strongPassword(pw) {
   return typeof pw === 'string' && pw.length >= 8 && /[A-Za-z]/.test(pw) && /\d/.test(pw);
@@ -1590,7 +1620,7 @@ const server = http.createServer(async (req, res) => {
     // sends the 6-digit code via WhatsApp. Generic response (no enumeration).
     if (method === 'POST' && pathname === '/api/public/forgot-password') {
       const b = await readJson(req);
-      const identifier = str(b.identifier || b.username || b.mobile, 64);
+      const identifier = normDigits(str(b.identifier || b.username || b.mobile, 64)).trim();
       if (!identifier) return err(res, 400, 'أدخل اسم المستخدم أو رقم الجوال');
       if (rateLimited('forgot', ip + ':' + identifier.toLowerCase(), 10, 15 * 60 * 1000)) {
         return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
@@ -1613,8 +1643,8 @@ const server = http.createServer(async (req, res) => {
     // POST /api/public/forgot-password/reset {identifier, code, newPassword}
     if (method === 'POST' && pathname === '/api/public/forgot-password/reset') {
       const b = await readJson(req);
-      const identifier = str(b.identifier || b.username || b.mobile, 64);
-      const code = str(b.code, 16);
+      const identifier = normDigits(str(b.identifier || b.username || b.mobile, 64)).trim();
+      const code = normDigits(str(b.code, 16)).replace(/\D/g, '');
       const password = typeof b.newPassword === 'string' ? b.newPassword : '';
       if (!identifier || !/^\d{6}$/.test(code)) return err(res, 400, 'أدخل كود التأكيد المكوّن من 6 أرقام');
       if (!strongPassword(password)) return err(res, 400, STRONG_MSG);
@@ -3286,19 +3316,7 @@ const server = http.createServer(async (req, res) => {
               : (m.message !== undefined ? str(m.message, 500) : (cur.message || '')),
           }));
         }
-        if (b.appVersion !== undefined) {
-          const v = b.appVersion || {};
-          setSetting('app_version', JSON.stringify({
-            latestVersion: str(v.latestVersion, 32) || '1.0.0',
-            latestVersionCode: parseInt(v.latestVersionCode, 10) || 1,
-            minVersion: str(v.minVersion, 32) || '1.0.0',
-            minVersionCode: parseInt(v.minVersionCode, 10) || 1,
-            forceUpdate: !!(v.forceUpdate || v.forced),
-            updateUrl: str(v.updateUrl, 1000),
-            message: str(v.message || v.releaseNotes, 500),
-            releaseNotes: str(v.releaseNotes || v.message, 500),
-          }));
-        }
+        if (b.appVersion !== undefined) saveAppVersion(b.appVersion || {});
         audit('employee', emp.id, emp.username, 'settings_update', 'settings', 'ok', ip);
         return send(res, 200, { ok: true, maintenance: maintenance(), appVersion: appVersionInfo() });
       }
@@ -3311,16 +3329,10 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/admin/app-version' && (method === 'PUT' || method === 'PATCH' || method === 'POST')) {
         if (need('settings.manage')) return;
         const v = await readJson(req);
-        setSetting('app_version', JSON.stringify({
-          latestVersion: str(v.latestVersion, 32) || '1.0.0',
-          latestVersionCode: parseInt(v.latestVersionCode, 10) || 1,
-          minVersion: str(v.minVersion, 32) || '1.0.0',
-          minVersionCode: parseInt(v.minVersionCode, 10) || 1,
-          forceUpdate: !!(v.forceUpdate || v.forced),
-          updateUrl: str(v.updateUrl, 1000),
-          message: str(v.message || v.releaseNotes, 500),
-          releaseNotes: str(v.releaseNotes || v.message, 500),
-        }));
+        if (str(v.updateUrl, 1000).trim() && !/^https?:\/\//i.test(str(v.updateUrl, 1000).trim())) {
+          return err(res, 400, 'رابط التحميل يجب أن يبدأ بـ http:// أو https://');
+        }
+        saveAppVersion(v);
         audit('employee', emp.id, emp.username, 'app_version_update', 'app_version', 'ok', ip);
         return send(res, 200, { ok: true, appVersion: appVersionInfo() });
       }

@@ -1,0 +1,22 @@
+# Render Blueprint — WESAL / وصال backend (demo/prototype, NOT deployed yet)
+# Service name wesal-server -> https://wesal-server.onrender.com
+# Deploy: Render Dashboard -> New -> Blueprint -> select this repo,
+# or New -> Web Service -> connect repo (build: empty, start below).
+# NOTE: free-tier disk is ephemeral — data/ (SQLite wesal.db + ID documents)
+# is lost on redeploy/restart. Fine for a presentation demo; use a persistent
+# disk or external storage before any real use.
+services:
+  - type: web
+    name: wesal-server
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: node src/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: PORT
+        value: "10000"
+      - key: JWT_SECRET
+        generateValue: true

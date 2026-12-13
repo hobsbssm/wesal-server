@@ -1,0 +1,13 @@
+{
+  "description": "WESAL / وصال backend — interbank transfer demo, YER only (zero dependencies, Node >= 22)",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "src/server.js",
+  "name": "wesal-server",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/smoke.js && node test/security.js && node test/bank-linking.js"
+  },
+  "version": "1.0.0"
+}

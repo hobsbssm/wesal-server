@@ -1808,7 +1808,7 @@ const server = http.createServer(async (req, res) => {
         const q = (url.searchParams.get('q') || url.searchParams.get('search') || '').trim();
         const fromDate = url.searchParams.get('from'); const toDate = url.searchParams.get('to');
         let rows = db.prepare('SELECT * FROM transfers WHERE user_id=? ORDER BY id DESC LIMIT 500').all(user.id);
-        if (status) rows = rows.filter((t) => t.status === status);
+        if (status && status !== 'all') rows = rows.filter((t) => t.status === status);
         if (q) rows = rows.filter((t) => t.reference.toLowerCase().includes(q.toLowerCase()) ||
           t.beneficiary_name.includes(q) || t.to_account.includes(q));
         if (fromDate) rows = rows.filter((t) => t.created_at >= fromDate);
@@ -2475,7 +2475,7 @@ const server = http.createServer(async (req, res) => {
         const status = url.searchParams.get('status');
         const q = (url.searchParams.get('q') || url.searchParams.get('search') || '').trim().toLowerCase();
         let rows = db.prepare('SELECT * FROM transfers ORDER BY id DESC LIMIT 500').all();
-        if (status) rows = rows.filter((t) => t.status === status);
+        if (status && status !== 'all') rows = rows.filter((t) => t.status === status);
         if (q) rows = rows.filter((t) => t.reference.toLowerCase().includes(q) || t.beneficiary_name.toLowerCase().includes(q));
         const reconciliation = {};
         for (const s of TRANSFER_STATUSES) {
@@ -2891,7 +2891,7 @@ const server = http.createServer(async (req, res) => {
         if (need('support.view')) return;
         const status = url.searchParams.get('status');
         let rows = db.prepare('SELECT * FROM support_tickets ORDER BY updated_at DESC LIMIT 300').all();
-        if (status) rows = rows.filter((t) => t.status === status);
+        if (status && status !== 'all') rows = rows.filter((t) => t.status === status);
         return send(res, 200, { items: rows.map((t) => ticketItem(t, false)) });
       }
       if (seg.length >= 5 && seg[2] === 'support' && seg[3] === 'tickets') {
@@ -3259,7 +3259,7 @@ const server = http.createServer(async (req, res) => {
         const status = url.searchParams.get('status');
         const fromDate = url.searchParams.get('from'); const toDate = url.searchParams.get('to');
         let rows = db.prepare('SELECT * FROM transfers ORDER BY id DESC LIMIT 5000').all();
-        if (status) rows = rows.filter((t) => t.status === status);
+        if (status && status !== 'all') rows = rows.filter((t) => t.status === status);
         if (fromDate) rows = rows.filter((t) => t.created_at >= fromDate);
         if (toDate) rows = rows.filter((t) => t.created_at <= toDate + 'T23:59:59.999Z');
         const totals = {

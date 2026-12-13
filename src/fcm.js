@@ -16,14 +16,14 @@ function loadCredentials(env) {
   try {
     if (env.FCM_SERVICE_ACCOUNT_JSON) {
       const c = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON);
-      if (c.client_email && c.private_key && c.project_id) return c;
+      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\n/g, '\n'); return c; }
       console.error('[fcm] FCM_SERVICE_ACCOUNT_JSON missing fields');
       return null;
     }
     const p = env.FCM_SERVICE_ACCOUNT_PATH || DEFAULT_SECRET_PATH;
     if (fs.existsSync(p)) {
       const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-      if (c.client_email && c.private_key && c.project_id) return c;
+      if (c.client_email && c.private_key && c.project_id) { c.private_key = c.private_key.replace(/\\n/g, '\n'); return c; }
       console.error('[fcm] service account file missing fields:', p);
       return null;
     }

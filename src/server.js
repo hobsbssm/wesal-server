@@ -3475,7 +3475,8 @@ function start(port) {
       setTimeout(async () => {
         try {
           const last = Number(getSetting('push_boot_test_at', '0')) || 0;
-          if (Date.now() - last < 30 * 60 * 1000) return;
+          const prev = getJsonSetting('push_last', null);
+          if (Date.now() - last < 30 * 60 * 1000 && prev && prev.sent > 0) return;
           const tokens = [
             ...db.prepare('SELECT token FROM device_tokens WHERE length(token)>40').all(),
             ...db.prepare('SELECT token FROM employee_device_tokens WHERE length(token)>40').all(),

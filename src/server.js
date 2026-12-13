@@ -337,7 +337,7 @@ function getJsonSetting(key, def) {
   try { const v = JSON.parse(getSetting(key, '')); return v && typeof v === 'object' ? v : def; }
   catch { return def; }
 }
-const maintenance = () => ({ enabled: false, message: 'الخدمة متوقفة مؤقتًا للصيانة', ...getJsonSetting('maintenance', {}) });
+const maintenance = () => ({ enabled: false, message: '', ...getJsonSetting('maintenance', {}) });
 const appVersionInfo = () => {
   const v = {
     latestVersion: '1.0.0', latestVersionCode: 1, minVersion: '1.0.0', minVersionCode: 1,
@@ -2476,6 +2476,28 @@ const server = http.createServer(async (req, res) => {
             expiresAt: issued.expiresAt, phoneVerified: false, phoneVerificationPending: true,
           });
         }
+        if (method === 'DELETE' && seg.length === 4) {
+          if (need('customers.review')) return;
+          const docs = db.prepare('SELECT file_path FROM documents WHERE user_id=?').all(row.id);
+          const del = (sql) => { try { db.prepare(sql).run(row.id); } catch { /* table may not exist */ } };
+          del('DELETE FROM transfer_status_history WHERE transfer_id IN (SELECT id FROM transfers WHERE user_id=?)');
+          del('DELETE FROM transfers WHERE user_id=?');
+          del('DELETE FROM support_messages WHERE ticket_id IN (SELECT id FROM support_tickets WHERE user_id=?)');
+          del('DELETE FROM support_tickets WHERE user_id=?');
+          del('DELETE FROM bank_link_events WHERE user_id=?');
+          del('DELETE FROM bank_accounts WHERE user_id=?');
+          del('DELETE FROM documents WHERE user_id=?');
+          del('DELETE FROM customer_notes WHERE user_id=?');
+          del('DELETE FROM activation_codes WHERE user_id=?');
+          del('DELETE FROM device_tokens WHERE user_id=?');
+          del("DELETE FROM notifications WHERE audience='user' AND user_id=?");
+          try { db.prepare("DELETE FROM sessions WHERE principal_type='user' AND principal_id=?").run(String(row.id)); } catch {}
+          db.prepare('DELETE FROM users WHERE id=?').run(row.id);
+          for (const d of docs) { try { fs.unlinkSync(d.file_path); } catch {} }
+          audit('employee', emp.id, emp.username, 'customer_delete', row.id, 'ok', ip,
+            { fullName: row.full_name, mobile: row.mobile, customerNumber: row.customer_number });
+          return send(res, 200, { ok: true, deleted: true });
+        }
         // status change / approve / reject / suspend / needs-data / verifying
         const statusAction = seg.length === 5
           ? { status: null, approve: 'approved', reject: 'rejected', suspend: 'suspended',
@@ -2885,7 +2907,7 @@ const server = http.createServer(async (req, res) => {
         // Admin may not send mediaType: infer it from the uploaded file URL.
         if (ad.mediaUrl) ad.mediaType = inferMediaType(ad.mediaUrl, ad.mediaType);
         const urlOk = (u) => !u || /^https?:\/\//i.test(u) || /^\/api\/public\/ads-media\/[A-Za-z0-9._-]+$/.test(u);
-        if (!ad.title || !['image', 'video', 'text'].includes(ad.mediaType) ||
+        if ((!ad.title && !ad.mediaUrl) || !['image', 'video', 'text'].includes(ad.mediaType) ||
             !['home', 'transfer_success'].includes(ad.placement) || // never login/password/bank-data screens
             !urlOk(ad.mediaUrl) || !urlOk(ad.linkUrl) ||
             (ad.startsAt && ad.endsAt && ad.startsAt > ad.endsAt) ||
@@ -3217,19 +3239,27 @@ const server = http.createServer(async (req, res) => {
       // ----- app version / maintenance settings -----
       if (pathname === '/api/admin/settings' && method === 'GET') {
         if (need('settings.manage')) return;
+        const maint = maintenance();
         return send(res, 200, {
           whatsappUrl: WHATSAPP_URL, currency: CURRENCY,
-          maintenance: maintenance(), appVersion: appVersionInfo(),
+          maintenance: maint, maintenanceMode: !!maint.enabled,
+          maintenanceMessage: maint.message || '',
+          appVersion: appVersionInfo(),
           pushConfigured: fcm.configured(), demo: true,
         });
       }
       if (pathname === '/api/admin/settings' && (method === 'PUT' || method === 'PATCH')) {
         if (need('settings.manage')) return;
         const b = await readJson(req);
-        if (b.maintenance !== undefined) {
-          const m = b.maintenance || {};
+        if (b.maintenance !== undefined || b.maintenanceMode !== undefined ||
+            b.maintenanceMessage !== undefined) {
+          const m = (b.maintenance && typeof b.maintenance === 'object') ? b.maintenance : {};
+          const cur = maintenance();
           setSetting('maintenance', JSON.stringify({
-            enabled: !!m.enabled, message: str(m.message, 500) || 'الخدمة متوقفة مؤقتًا للصيانة',
+            enabled: b.maintenanceMode !== undefined ? !!b.maintenanceMode
+              : (m.enabled !== undefined ? !!m.enabled : !!cur.enabled),
+            message: b.maintenanceMessage !== undefined ? str(b.maintenanceMessage, 500)
+              : (m.message !== undefined ? str(m.message, 500) : (cur.message || '')),
           }));
         }
         if (b.appVersion !== undefined) {

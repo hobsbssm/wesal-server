@@ -1,5 +1,5 @@
 {
-  "description": "WESAL / وصال backend — interbank transfer demo, YER only (zero dependencies, Node >= 22)",
+  "description": "WESAL / \u0648\u0635\u0627\u0644 backend \u2014 interbank transfer demo, YER only (zero dependencies, Node >= 22)",
   "engines": {
     "node": ">=22"
   },
@@ -9,5 +9,8 @@
     "start": "node src/boot.js",
     "test": "node test/smoke.js && node test/security.js && node test/bank-linking.js && node test/phone-verification.js && node test/refresh-backup.js"
   },
-  "version": "1.0.3"
+  "version": "1.0.3",
+  "dependencies": {
+    "sharp": "^0.35.6"
+  }
 }

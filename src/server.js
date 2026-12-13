@@ -18,6 +18,19 @@ const bank = require('./bank-integration');
 const persistence = require('./persistence');
 const { createFcm } = require('./fcm');
 const fcm = createFcm();
+let sharp = null;
+try { sharp = require('../vendor/node_modules/sharp'); } catch { try { sharp = require('sharp'); } catch { /* fallback */ } }
+// Ad banner standard: 1600x800 (2:1) WebP — a 2MB PNG becomes ~100KB,
+// so the banner appears instantly even on weak connections.
+async function optimizeAdImage(buf) {
+  if (!sharp) return null;
+  try {
+    const out = await sharp(buf).rotate()
+      .resize(1600, 800, { fit: 'cover', position: 'centre' })
+      .webp({ quality: 78 }).toBuffer();
+    return out.length < buf.length ? out : null;
+  } catch { return null; }
+}
 
 const VERSION = '1.0.3';
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -1305,11 +1318,27 @@ const server = http.createServer(async (req, res) => {
       const ext = path.extname(seg[3]).toLowerCase();
       const mime = { '.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp',
         '.mp4': 'video/mp4', '.webm': 'video/webm' }[ext] || 'application/octet-stream';
-      const data = stored ? stored.data : fs.readFileSync(filePath);
+      let data = stored ? Buffer.from(stored.data) : fs.readFileSync(filePath);
+      let outMime = (stored && stored.mime) || mime;
+      if (outMime.startsWith('image/') && data.length > 250 * 1024) {
+        const opt = await optimizeAdImage(data);
+        if (opt) {
+          data = opt; outMime = 'image/webp';
+          try {
+            db.prepare('INSERT OR REPLACE INTO ad_media(name,mime,data) VALUES(?,?,?)')
+              .run(seg[3], outMime, data);
+            fs.writeFileSync(filePath, data);
+          } catch { /* serve optimized anyway */ }
+        }
+      }
+      const etag = '"' + crypto.createHash('sha1').update(data).digest('hex') + '"';
+      if (req.headers['if-none-match'] === etag) {
+        res._wesalCode = 304; res.writeHead(304, { ETag: etag }); return res.end();
+      }
       res._wesalCode = 200;
-      res.writeHead(200, { 'Content-Type': mime, 'Content-Length': data.length,
+      res.writeHead(200, { 'Content-Type': outMime, 'Content-Length': data.length,
         'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'public, max-age=86400' });
+        'Cache-Control': 'public, max-age=31536000, immutable', ETag: etag });
       return res.end(data);
     }
     if (method === 'GET' && pathname === '/api/public/banks') {
@@ -2874,17 +2903,22 @@ const server = http.createServer(async (req, res) => {
           : isMp4 ? { mime: 'video/mp4', ext: 'mp4', mediaType: 'video' }
           : isWebm ? { mime: 'video/webm', ext: 'webm', mediaType: 'video' } : null;
         if (!media) return err(res, 400, 'الملف غير مدعوم — ارفع صورة JPEG/PNG/WebP أو فيديو MP4/WebM');
+        let outBuf = buf, outMime = media.mime, outExt = media.ext;
+        if (media.mediaType === 'image') {
+          const opt = await optimizeAdImage(buf);
+          if (opt) { outBuf = opt; outMime = 'image/webp'; outExt = 'webp'; }
+        }
         const adsDir = path.join(DATA_DIR, 'ads-media');
         fs.mkdirSync(adsDir, { recursive: true });
-        const fileName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${media.ext}`;
-        fs.writeFileSync(path.join(adsDir, fileName), buf);
-        db.prepare('INSERT OR REPLACE INTO ad_media(name,mime,data) VALUES(?,?,?)').run(fileName, media.mime, buf);
+        const fileName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}.${outExt}`;
+        fs.writeFileSync(path.join(adsDir, fileName), outBuf);
+        db.prepare('INSERT OR REPLACE INTO ad_media(name,mime,data) VALUES(?,?,?)').run(fileName, outMime, outBuf);
         audit('employee', emp.id, emp.username, 'ad_media_upload', fileName, 'ok', ip,
-          { mediaType: media.mediaType, size: buf.length });
+          { mediaType: media.mediaType, size: outBuf.length, originalSize: buf.length });
         return send(res, 201, {
           ok: true, url: `/api/public/ads-media/${fileName}`,
           mediaUrl: `/api/public/ads-media/${fileName}`,
-          mediaType: media.mediaType, mime: media.mime, size: buf.length,
+          mediaType: media.mediaType, mime: outMime, size: outBuf.length, originalSize: buf.length,
         });
       }
       if (pathname === '/api/admin/ads' && method === 'GET') {

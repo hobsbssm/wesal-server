@@ -11,7 +11,7 @@ services:
     name: wesal-server
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install --omit=dev
     startCommand: node src/boot.js
     healthCheckPath: /api/health
     envVars:

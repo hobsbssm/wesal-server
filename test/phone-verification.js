@@ -18,10 +18,12 @@ const wrongCode = (...avoid) => ['000000', '111111', '222222', '333333']
     const admin = r.json.token;
     await call('POST', '/api/admin/change-password', { currentPassword: 'OwnerPass1', newPassword: 'OwnerPass2' }, admin);
 
+    const uploadTokens = {};
     const register = async (name, mobile, username) => {
       const res = await call('POST', '/api/public/register',
         { fullName: name, mobile, username, password: 'UserPass1', confirmPassword: 'UserPass1' });
       if (res.status !== 201) throw new Error('register failed: ' + JSON.stringify(res.json));
+      uploadTokens[res.json.requestId] = res.json.uploadToken;
       return res.json.requestId;
     };
     const issue = (id, token) => call('POST', `/api/admin/customers/${id}/phone-verification`, {}, token === undefined ? admin : token);
@@ -99,7 +101,7 @@ const wrongCode = (...avoid) => ['000000', '111111', '222222', '333333']
     // ----- user 2: verifying -> 5 wrong attempts lock the code -----
     const u2 = await register('خالد عمر', '777333444', 'khaled1');
     r = await call('POST', `/api/public/register/${u2}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': uploadTokens[u2], 'Content-Type': 'image/png' } });
     check('user2 id upload -> verifying', r.status === 200 && r.json.status === 'verifying', r.json);
     r = await issue(u2);
     check('admin issue (verifying) ok', r.status === 200 && /^\d{6}$/.test(r.json.code), r.json);
@@ -126,7 +128,7 @@ const wrongCode = (...avoid) => ['000000', '111111', '222222', '333333']
     // ----- user 3: phone code vs activation code never confused -----
     const u3 = await register('منى حسن', '777555666', 'mona1');
     await call('POST', `/api/public/register/${u3}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': uploadTokens[u3], 'Content-Type': 'image/png' } });
     r = await issue(u3);
     const phoneCodeOld = r.json.code;
     r = await call('POST', `/api/admin/customers/${u3}/approve`, {}, admin);

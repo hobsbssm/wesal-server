@@ -50,7 +50,7 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
         { fullName: 'عميل ' + username, mobile, username, password: 'UserPass1' });
       const id = reg.json.requestId;
       await call('POST', `/api/public/register/${id}/id-document`, PNG_1X1, null,
-        { raw: true, headers: { 'x-doc-type': 'passport', 'Content-Type': 'image/png' } });
+        { raw: true, headers: { 'x-doc-type': 'passport', 'x-upload-token': reg.json.uploadToken, 'Content-Type': 'image/png' } });
       const ap = await call('POST', `/api/admin/customers/${id}/approve`, {}, admin);
       await call('POST', '/api/public/activate', { identifier: username, activationCode: ap.json.activationCode });
       const l = await call('POST', '/api/public/login', { identifier: username, password: 'UserPass1' });
@@ -187,7 +187,7 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     const reg2 = await call('POST', '/api/public/register',
       { fullName: 'عميل ثانٍ', mobile: '772222333', username: 'cust2', password: 'UserPass1' });
     await call('POST', `/api/public/register/${reg2.json.requestId}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': reg2.json.uploadToken, 'Content-Type': 'image/png' } });
     const ap2 = await call('POST', `/api/admin/customers/${reg2.json.requestId}/approve`, {}, reviewer.token);
     check('reviewer approves customer', ap2.status === 200 && ap2.json.activationCode, ap2.json);
     r = await call('POST', '/api/admin/activation-codes', { userId: reg2.json.requestId }, admin);
@@ -205,13 +205,14 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     const reg3 = await call('POST', '/api/public/register',
       { fullName: 'عميل ثالث', mobile: '773333444', username: 'cust3', password: 'UserPass1' });
     await call('POST', `/api/public/register/${reg3.json.requestId}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': reg3.json.uploadToken, 'Content-Type': 'image/png' } });
     r = await call('POST', `/api/admin/customers/${reg3.json.requestId}/needs-data`, { reason: 'الصورة غير واضحة' }, admin);
     check('needs_data state', r.status === 200 && r.json.status === 'needs_data', r.json);
     r = await call('POST', '/api/public/login', { identifier: 'cust3', password: 'UserPass1' });
     check('login needs_data 403', r.status === 403 && r.json.accountStatus === 'needs_data' && r.json.statusReason === 'الصورة غير واضحة', r.json);
+    reg3.json.uploadToken = r.json.uploadToken; // login 403 re-issues the upload token
     r = await call('POST', `/api/public/register/${reg3.json.requestId}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'passport', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'passport', 'x-upload-token': reg3.json.uploadToken, 'Content-Type': 'image/png' } });
     check('re-upload after needs_data -> verifying', r.status === 200 && r.json.status === 'verifying', r.json);
     r = await call('POST', `/api/admin/customers/${reg3.json.requestId}/reject`, { reason: 'وثيقة غير صالحة' }, admin);
     check('rejected state', r.status === 200 && r.json.status === 'rejected', r.json);
@@ -233,7 +234,7 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     // maintenance + app version
     r = await call('PUT', '/api/admin/settings', {
       maintenance: { enabled: true, message: 'صيانة الليلة' },
-      appVersion: { latestVersion: '1.1.0', minVersion: '1.0.0', forceUpdate: true, updateUrl: 'https://example.com/wesal.apk', message: 'حدّث التطبيق' },
+      appVersion: { latestVersion: '1.1.0', minVersion: '1.0.0', forceUpdate: true, updateUrl: 'https://muse.ai/files/x/wesal.apk', message: 'حدّث التطبيق' },
     }, admin);
     check('settings update', r.status === 200 && r.json.maintenance.enabled === true && r.json.appVersion.forceUpdate === true, r.json);
     r = await call('GET', '/api/public/config');

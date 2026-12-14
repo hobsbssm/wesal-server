@@ -85,6 +85,19 @@ const accountHash = (bankId, accountNumber) =>
   sha256Hex(`${normalizeBankId(bankId)}:${normalizeAccountNumber(accountNumber)}`);
 
 // ---------- encryption at rest: AES-256-GCM ----------
+// Key priority: WESAL_DATA_KEY env -> derived from JWT_SECRET env (present
+// in production via render.yaml generateValue) -> known-constant DEV key
+// ONLY outside production. In production with neither env set we refuse
+// rather than encrypt real data under a key printed in the source.
+// Decryption tries the current key, then JWT-derived, then the legacy dev
+// key, so rows encrypted before this fix (dev key) still read after deploy.
+const DEV_DATA_KEY = crypto.createHash('sha256')
+  .update('wesal-dev-data-key-do-not-use-in-production').digest();
+const jwtDerivedKey = (env) => (env.JWT_SECRET
+  ? crypto.createHash('sha256').update('wesal-data-key-v1:' + env.JWT_SECRET).digest()
+  : null);
+const isProductionEnv = (env) => env.NODE_ENV === 'production' ||
+  !!(env.RENDER || env.RENDER_SERVICE_ID || env.RENDER_EXTERNAL_URL);
 let devKeyWarned = false;
 function getDataKey(env = process.env) {
   const raw = env.WESAL_DATA_KEY || '';
@@ -96,12 +109,16 @@ function getDataKey(env = process.env) {
     } catch { /* fall through to derived */ }
     return { key: crypto.createHash('sha256').update(raw).digest(), dev: false };
   }
+  const derived = jwtDerivedKey(env);
+  if (derived) return { key: derived, dev: false };
+  if (isProductionEnv(env)) {
+    throw new Error('WESAL_DATA_KEY/JWT_SECRET not set in production — refusing known-constant dev data key');
+  }
   if (!devKeyWarned) {
     devKeyWarned = true;
-    console.warn('[wesal] WESAL_DATA_KEY not set — using a derived DEVELOPMENT data key. ' +
-      'Set WESAL_DATA_KEY (32-byte base64/hex) before any real use.');
+    console.warn('[wesal] WESAL_DATA_KEY/JWT_SECRET not set — using DEVELOPMENT data key (non-production only).');
   }
-  return { key: crypto.createHash('sha256').update('wesal-dev-data-key-do-not-use-in-production').digest(), dev: true };
+  return { key: DEV_DATA_KEY, dev: true };
 }
 function encryptText(plaintext, key) {
   const iv = crypto.randomBytes(12);
@@ -110,12 +127,24 @@ function encryptText(plaintext, key) {
   const tag = cipher.getAuthTag();
   return ['v1', iv.toString('base64url'), tag.toString('base64url'), enc.toString('base64url')].join(':');
 }
-function decryptText(payload, key) {
+function decryptWithKey(payload, key) {
   const [v, ivB, tagB, encB] = String(payload || '').split(':');
   if (v !== 'v1' || !ivB || !tagB || !encB) throw new BankError('بيانات مشفرة غير صالحة', { code: 'DECRYPT_FAILED', status: 500 });
   const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivB, 'base64url'));
   decipher.setAuthTag(Buffer.from(tagB, 'base64url'));
   return Buffer.concat([decipher.update(Buffer.from(encB, 'base64url')), decipher.final()]).toString('utf8');
+}
+function decryptText(payload, key, env = process.env) {
+  const candidates = [key];
+  const derived = jwtDerivedKey(env);
+  if (derived) candidates.push(derived);
+  candidates.push(DEV_DATA_KEY); // legacy rows encrypted before the key fix
+  let lastErr = null;
+  for (const k of candidates) {
+    if (!k) continue;
+    try { return decryptWithKey(payload, k); } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new BankError('بيانات مشفرة غير صالحة', { code: 'DECRYPT_FAILED', status: 500 });
 }
 
 // ---------- webhook signatures: HMAC-SHA256, timing-safe ----------
@@ -402,7 +431,7 @@ module.exports = {
   BankError, mapBankError, withRetry, BANK_ERROR_MAP,
   findSecretField, containsSecretField, assertNoSecretFields,
   normalizeAccountNumber, validAccountNumber, maskAccountNumber, accountHash, sha256Hex,
-  getDataKey, encryptText, decryptText,
+  getDataKey, encryptText, decryptText, isProductionEnv,
   signWebhook, verifyWebhookSignature,
   BankAdapter, DemoAdapter, LiveAdapter, AlKuraimiAdapter, AlQatibiAdapter,
   liveCredentialsFromEnv, registerBankAdapter, getBankAdapter, listRegisteredBanks,

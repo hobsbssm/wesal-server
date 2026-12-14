@@ -8,7 +8,7 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
   const { check, call, finish } = makeHarness(base);
   try {
     let r = await call('GET', '/api/health');
-    check('health wesal', r.status === 200 && r.json.service === 'wesal-server' && r.json.setupRequired === true, r.json);
+    check('health wesal minimal', r.status === 200 && r.json.service === 'wesal-server' && !('setupRequired' in r.json) && !('backup' in r.json) && !('push' in r.json), r.json);
     r = await call('GET', '/api/public/config');
     check('config: exactly 2 seeded banks', r.json.banks.length === 2, r.json.banks);
     check('config: القطيبي الإسلامي + الكريمي only',
@@ -36,15 +36,17 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     r = await call('POST', '/api/public/register', { fullName: 'أحمد محمد', mobile: '777123456', username: 'ahmed1', password: 'AhmedPass1', confirmPassword: 'AhmedPass1' });
     check('register pending', r.status === 201 && r.json.status === 'pending' && r.json.requestId, r.json);
     const requestId = r.json.requestId;
+    let uploadToken = r.json.uploadToken;
     r = await call('POST', '/api/public/register', { fullName: 'شخص آخر', mobile: '777999888', username: 'AHMED1', password: 'AhmedPass1' });
     check('duplicate username (case-insensitive) 409', r.status === 409, r.json);
     r = await call('POST', '/api/public/register', { fullName: 'شخص آخر', mobile: '+967777123456', username: 'other1', password: 'AhmedPass1' });
     check('duplicate mobile 409', r.status === 409, r.json);
     r = await call('POST', '/api/public/login', { identifier: 'ahmed1', password: 'AhmedPass1' });
     check('login pending -> 403 + accountStatus', r.status === 403 && r.json.accountStatus === 'pending' && r.json.whatsappUrl === 'https://wa.me/967776343410', r.json);
+    uploadToken = r.json.uploadToken; // login 403 re-issues the upload token
 
     r = await call('POST', `/api/public/register/${requestId}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': uploadToken, 'Content-Type': 'image/png' } });
     check('id upload -> verifying', r.status === 200 && r.json.status === 'verifying', r.json);
     r = await call('GET', `/api/public/register/${requestId}/status`);
     check('status verifying + hasDocument', r.json.status === 'verifying' && r.json.hasDocument === true, r.json);

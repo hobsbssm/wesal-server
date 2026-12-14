@@ -70,12 +70,14 @@ const ROLES = ['super_admin', 'admin', 'reviewer', 'executor', 'support', 'ads_m
 const ROLE_PERMISSIONS = {
   super_admin: ['*'],
   admin: ['dashboard.view', 'customers.view', 'customers.review', 'customers.notes',
+    'customers.documents', 'customers.reset_code', 'customers.delete',
     'transfers.view', 'transfers.review', 'transfers.execute', 'transfers.assign',
     'banks.manage', 'fees.view', 'fees.manage', 'ads.view', 'ads.manage',
     'support.view', 'support.reply', 'faq.manage', 'employees.view',
     'activation.manage', 'broadcast.send', 'settings.manage', 'reports.view',
     'audit.view', 'notifications.view', 'bank_accounts'],
   reviewer: ['dashboard.view', 'customers.view', 'customers.review', 'customers.notes',
+    'customers.documents',
     'transfers.view', 'transfers.review', 'transfers.assign', 'activation.manage', 'notifications.view',
     'bank_accounts'],
   executor: ['dashboard.view', 'transfers.view', 'transfers.execute', 'notifications.view'],
@@ -91,11 +93,16 @@ const ACTIVATION_TTL_MS = 24 * 60 * 60 * 1000; // short-lived
 const ACTIVATION_MAX_ATTEMPTS = 5;
 const PHONE_VERIFY_TTL_MS = 10 * 60 * 1000;
 const PHONE_VERIFY_MAX_ATTEMPTS = 5;
-const USER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const EMPLOYEE_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // access token
-// Long-lived rotating refresh token: session survives app updates and
-// access-token expiry; only logout / password change / revoke ends it.
+const USER_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // user access token: 24h (app refreshes)
+const EMPLOYEE_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // employee access token
+// Rotating refresh token, bounded by an ABSOLUTE session lifetime from
+// creation regardless of rotation: employee 30d, user 90d. Replay of a
+// rotated-out refresh token revokes the whole session (theft signal).
 const REFRESH_TTL_MS = 180 * 24 * 60 * 60 * 1000;
+const EMPLOYEE_SESSION_ABS_MS = 30 * 24 * 60 * 60 * 1000;
+const USER_SESSION_ABS_MS = 90 * 24 * 60 * 60 * 1000;
+const sessionAbsMs = (principalType) =>
+  (principalType === 'employee' ? EMPLOYEE_SESSION_ABS_MS : USER_SESSION_ABS_MS);
 
 // ---------- database ----------
 const db = new DatabaseSync(path.join(DATA_DIR, 'wesal.db'));
@@ -298,6 +305,8 @@ CREATE INDEX IF NOT EXISTS idx_activation_user ON activation_codes(user_id, id D
   if (!cols.includes('phone_verified')) db.exec('ALTER TABLE users ADD COLUMN phone_verified INTEGER DEFAULT 0');
   if (!cols.includes('password_reset_requested_at')) db.exec('ALTER TABLE users ADD COLUMN password_reset_requested_at TEXT');
   if (!cols.includes('phone_verify_requested_at')) db.exec('ALTER TABLE users ADD COLUMN phone_verify_requested_at TEXT');
+  // Scoped ID-upload capability token (sha256 hash at rest; see register/login).
+  if (!cols.includes('upload_token_hash')) db.exec('ALTER TABLE users ADD COLUMN upload_token_hash TEXT');
 }
 // Migration: rotating refresh tokens on sessions (hashed at rest).
 {
@@ -307,6 +316,9 @@ CREATE INDEX IF NOT EXISTS idx_activation_user ON activation_codes(user_id, id D
   if (!cols.includes('token_version')) db.exec('ALTER TABLE sessions ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1');
 }
 db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_refresh ON sessions(refresh_hash)');
+// Rotated-out refresh token hashes: replaying any of them revokes the session.
+db.exec(`CREATE TABLE IF NOT EXISTS session_refresh_history(
+  refresh_hash TEXT PRIMARY KEY, session_id TEXT NOT NULL, rotated_at TEXT NOT NULL)`);
 // Migration: ID document bytes live IN the DB (like ad_media) so the B2
 // snapshot carries them across Render redeploys — files on the ephemeral
 // disk were lost while document rows survived («الوثيقة غير موجودة»).
@@ -416,9 +428,33 @@ function versionFromUpdateUrl(updateUrl) {
     (m[1] === '1' && m[2] === '0' ? parseInt(m[3], 10) + 1 : null);
   return code ? { name, code } : null;
 }
+// Update download URL allowlist: https only, known file hosts only. This is
+// the forced-update link every customer is sent to — a javascript:/http:/
+// arbitrary-host URL here is a takeover/phishing vector.
+const UPDATE_URL_HOSTS = ['muse.ai', 'github.com', 'objects.githubusercontent.com'];
+function validUpdateUrl(updateUrl) {
+  if (!updateUrl) return true; // empty = no forced update link
+  let u;
+  try { u = new URL(updateUrl); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  const host = u.hostname.toLowerCase();
+  return UPDATE_URL_HOSTS.includes(host) || host.endsWith('.githubusercontent.com');
+}
+// Changing the forced-update URL is super_admin only (settings.manage alone
+// is not enough); re-saving the same URL is not a change.
+function updateUrlChangeForbidden(emp, v) {
+  if (!v || v.updateUrl === undefined) return false;
+  const next = str(v.updateUrl, 1000).trim();
+  return next !== (appVersionInfo().updateUrl || '') && emp.role !== 'super_admin';
+}
 function saveAppVersion(v) {
   const cur = appVersionInfo();
   const updateUrl = str(v.updateUrl, 1000).trim();
+  if (!validUpdateUrl(updateUrl)) {
+    const e = new Error('رابط التحديث غير مسموح: يجب أن يكون https من muse.ai أو github.com');
+    e.status = 400; e.expose = true; throw e;
+  }
   const fromLink = updateUrl ? versionFromUpdateUrl(updateUrl) : null;
   let latestVersionCode = parseInt(v.latestVersionCode, 10) || cur.latestVersionCode || 1;
   if (fromLink) {
@@ -525,7 +561,9 @@ function notify(audience, userId, type, title, body, relatedId, data, broadcastI
     if (audience === 'user' && userId) {
       tokens = db.prepare('SELECT token FROM device_tokens WHERE user_id=?').all(userId).map((r) => r.token);
     } else if (audience === 'admin') {
-      tokens = db.prepare('SELECT token FROM employee_device_tokens').all().map((r) => r.token);
+      tokens = db.prepare(`SELECT t.token FROM employee_device_tokens t
+                           JOIN employees e ON e.id=t.employee_id WHERE e.is_active=1`)
+        .all().map((r) => r.token);
     } else if (audience === 'all') {
       tokens = db.prepare('SELECT token FROM device_tokens').all().map((r) => r.token);
     }
@@ -815,7 +853,7 @@ function send(res, code, obj) {
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-doc-type, Idempotency-Key, x-wesal-signature',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-doc-type, x-upload-token, x-setup-token, Idempotency-Key, x-wesal-signature',
     'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
@@ -862,11 +900,22 @@ const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max || 500) :
 
 // ---------- sessions / devices ----------
 const refreshHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+function sessionAbsoluteExpiry(sess) {
+  const created = Date.parse(sess.created_at) || Date.now();
+  return created + sessionAbsMs(sess.principal_type);
+}
 function issueRefresh(sessionId) {
+  const sess = db.prepare('SELECT * FROM sessions WHERE id=?').get(sessionId);
   const refreshToken = crypto.randomBytes(48).toString('base64url');
-  const exp = Date.now() + REFRESH_TTL_MS;
+  const absExp = sess ? sessionAbsoluteExpiry(sess) : Date.now() + REFRESH_TTL_MS;
+  const exp = Math.min(Date.now() + REFRESH_TTL_MS, absExp);
+  if (sess && sess.refresh_hash) {
+    // Remember the rotated-out hash: replaying it later revokes the session.
+    db.prepare('INSERT OR IGNORE INTO session_refresh_history(refresh_hash,session_id,rotated_at) VALUES(?,?,?)')
+      .run(sess.refresh_hash, sessionId, now());
+  }
   db.prepare('UPDATE sessions SET refresh_hash=?, refresh_expires_at=?, expires_at=? WHERE id=?')
-    .run(refreshHash(refreshToken), exp, exp, sessionId);
+    .run(refreshHash(refreshToken), exp, absExp, sessionId);
   return refreshToken;
 }
 function createSession(principalType, principalId, req, body, ttlMs, tokenVersion) {
@@ -877,7 +926,7 @@ function createSession(principalType, principalId, req, body, ttlMs, tokenVersio
     .run(id, principalType, String(principalId),
       str(b.deviceId, 128) || null, str(b.deviceName, 128) || null, str(b.platform, 64) || null,
       clientIp(req), String(req.headers['user-agent'] || '').slice(0, 256),
-      now(), now(), Date.now() + REFRESH_TTL_MS, tokenVersion || 1);
+      now(), now(), Date.now() + sessionAbsMs(principalType), tokenVersion || 1);
   return { id, refreshToken: issueRefresh(id) };
 }
 /** Rotate a refresh token: validates hash/expiry/revocation/token_version,
@@ -885,9 +934,24 @@ function createSession(principalType, principalId, req, body, ttlMs, tokenVersio
  *  {session, refreshToken, principal} or null. Old refresh token dies here. */
 function rotateRefresh(refreshToken, principalType) {
   if (!refreshToken || typeof refreshToken !== 'string' || refreshToken.length < 20) return null;
-  const sess = db.prepare('SELECT * FROM sessions WHERE refresh_hash=?').get(refreshHash(refreshToken));
-  if (!sess || sess.principal_type !== principalType) return null;
+  const hash = refreshHash(refreshToken);
+  const sess = db.prepare('SELECT * FROM sessions WHERE refresh_hash=?').get(hash);
+  if (!sess) {
+    // Replay of a rotated-out token = possible theft: revoke the session.
+    const hist = db.prepare('SELECT session_id FROM session_refresh_history WHERE refresh_hash=?').get(hash);
+    if (hist) {
+      const owner = db.prepare('SELECT * FROM sessions WHERE id=?').get(hist.session_id);
+      if (owner && owner.principal_type === principalType && !owner.revoked_at) {
+        revokeSession(owner.id);
+        audit(owner.principal_type, owner.principal_id, null, 'refresh_token_reuse',
+          owner.id, 'session_revoked', null);
+      }
+    }
+    return null;
+  }
+  if (sess.principal_type !== principalType) return null;
   if (sess.revoked_at || !sess.refresh_expires_at || sess.refresh_expires_at < Date.now()) return null;
+  if (sessionAbsoluteExpiry(sess) < Date.now()) { revokeSession(sess.id); return null; }
   const table = principalType === 'employee' ? 'employees' : 'users';
   const principal = db.prepare(`SELECT * FROM ${table} WHERE id=?`).get(sess.principal_id);
   if (!principal) return null;
@@ -902,6 +966,7 @@ function sessionValid(sid, principalType, principalId) {
   const s = db.prepare('SELECT * FROM sessions WHERE id=?').get(sid);
   if (!s || s.principal_type !== principalType || s.principal_id !== String(principalId)) return null;
   if (s.revoked_at || s.expires_at < Date.now()) return null;
+  if (sessionAbsoluteExpiry(s) < Date.now()) return null; // absolute lifetime cap
   db.prepare('UPDATE sessions SET last_seen_at=? WHERE id=?').run(now(), sid);
   return s;
 }
@@ -949,7 +1014,21 @@ const hasPerm = (emp, perm) => {
   const perms = ROLE_PERMISSIONS[emp.role] || [];
   return perms.includes('*') || perms.includes(perm);
 };
-const setupRequired = () => !db.prepare('SELECT id FROM employees LIMIT 1').get();
+// Scoped ID-upload capability: issued at register, re-issued on login 403
+// for pending/verifying/needs_data; only its sha256 hash is stored.
+function issueUploadToken(userId) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  db.prepare('UPDATE users SET upload_token_hash=? WHERE id=?').run(sha256(token), userId);
+  return token;
+}
+function uploadTokenOk(row, req) {
+  if (!row.upload_token_hash) return true; // legacy account: migration path
+  const presented = String(req.headers['x-upload-token'] || '');
+  if (!presented) return false;
+  const a = Buffer.from(sha256(presented));
+  const b = Buffer.from(row.upload_token_hash);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 function registerFailedLogin(table, id) {
   const row = db.prepare(`SELECT failed_logins FROM ${table} WHERE id=?`).get(id);
@@ -1030,7 +1109,8 @@ function transferItem(t, opts) {
     id: t.id, reference: t.reference,
     fromBankId: t.from_bank_id, fromBankName: from ? from.name_ar : t.from_bank_id,
     toBankId: t.to_bank_id, toBankName: to ? to.name_ar : t.to_bank_id,
-    fromAccount: t.from_account, toAccount: t.to_account,
+    fromAccount: (opts && opts.maskAccounts) ? maskAccount(t.from_account) : t.from_account,
+    toAccount: (opts && opts.maskAccounts) ? maskAccount(t.to_account) : t.to_account,
     fromAccountMasked: maskAccount(t.from_account), toAccountMasked: maskAccount(t.to_account),
     fromHolderName: t.from_holder_name || null, beneficiaryName: t.beneficiary_name,
     amount: t.amount, currency: t.currency, fee: t.fee, commission: t.fee, total: t.total,
@@ -1260,7 +1340,8 @@ function buildReceiptPdf(t, user) {
 
 // ---------- CSV / XLSX (minimal stored-zip OOXML) ----------
 const csvCell = (v) => {
-  const s = v == null ? '' : String(v);
+  let s = v == null ? '' : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // spreadsheet formula injection guard
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 };
 const buildCsv = (headers, rows) =>
@@ -1360,8 +1441,15 @@ async function changeTransferStatus(t, next, actorType, actorId, actorName, note
     }
   }
   const bankMode = t.bank_mode || ensureBankSettings(t.from_bank_id).mode;
-  db.prepare('UPDATE transfers SET status=?, status_reason=?, completed_at=?, bank_reference=?, bank_mode=?, updated_at=? WHERE id=?')
-    .run(next, note || null, completedAt, bankReference, bankMode, now(), t.id);
+  // Atomic compare-and-swap on the expected current status: a concurrent
+  // status change wins, this one gets 409 instead of silently overwriting.
+  const cas = db.prepare(`UPDATE transfers SET status=?, status_reason=?, completed_at=?,
+      bank_reference=?, bank_mode=?, updated_at=? WHERE id=? AND status=?`)
+    .run(next, note || null, completedAt, bankReference, bankMode, now(), t.id, t.status);
+  if (!cas.changes) {
+    const e = new Error('تغيّرت حالة التحويل أثناء التنفيذ، حدّث الصفحة وحاول مرة أخرى');
+    e.status = 409; e.expose = true; throw e;
+  }
   db.prepare(`INSERT INTO transfer_status_history(transfer_id,from_status,to_status,actor_type,actor_id,actor_name,note,created_at)
               VALUES(?,?,?,?,?,?,?,?)`)
     .run(t.id, t.status, next, actorType, actorId == null ? null : String(actorId), actorName || null, note || null, now());
@@ -1398,14 +1486,9 @@ const server = http.createServer(async (req, res) => {
 
     // ===== public =====
     if (method === 'GET' && pathname === '/api/health') {
-      return send(res, 200, {
-        service: 'wesal-server', appName: 'وصال', status: 'ok', version: VERSION,
-        setupRequired: setupRequired(), demo: true, backup: persistence.getStatus(),
-        push: { configured: fcm.configured(),
-          userDevices: db.prepare('SELECT COUNT(*) n FROM device_tokens WHERE length(token)>40').get().n,
-          adminDevices: db.prepare('SELECT COUNT(*) n FROM employee_device_tokens WHERE length(token)>40').get().n,
-          last: fcm.getLastResult(), key: fcm.keyInfo ? fcm.keyInfo() : null },
-      });
+      // Minimal public shape only: no setupRequired (takeover signal), no
+      // backup/push internals. Detailed health: GET /api/admin/health.
+      return send(res, 200, { service: 'wesal-server', status: 'ok', version: VERSION });
     }
     if (method === 'GET' && pathname === '/api/public/config') {
       return send(res, 200, {
@@ -1472,7 +1555,7 @@ const server = http.createServer(async (req, res) => {
       const from = bankById(b.fromBankId); const to = bankById(b.toBankId);
       const amount = Number(b.amount);
       if (!from || !from.is_active || !to || !to.is_active) return err(res, 400, 'اختر البنك المرسل منه والبنك المستلم');
-      if (!Number.isFinite(amount) || amount <= 0) return err(res, 400, 'أدخل مبلغًا صحيحًا أكبر من صفر');
+      if (!Number.isFinite(amount) || round2(amount) <= 0 || amount > 100000000) return err(res, 400, 'أدخل مبلغًا صحيحًا أكبر من صفر');
       const { fee, rule } = computeFee(from.id, to.id, round2(amount));
       return send(res, 200, {
         fromBankId: from.id, toBankId: to.id, amount: round2(amount),
@@ -1499,15 +1582,16 @@ const server = http.createServer(async (req, res) => {
       if (db.prepare('SELECT id FROM users WHERE mobile=?').get(mobile)) return err(res, 409, 'رقم الجوال مسجل مسبقًا');
       if (db.prepare('SELECT id FROM users WHERE username=? COLLATE NOCASE').get(username)) return err(res, 409, 'اسم المستخدم مستخدم مسبقًا');
       const id = crypto.randomUUID();
-      db.prepare(`INSERT INTO users(id,full_name,mobile,username,password_hash,status,created_at,updated_at)
-                  VALUES(?,?,?,?,?,'pending',?,?)`)
-        .run(id, fullName, mobile, username, hashPassword(password), now(), now());
+      const uploadToken = crypto.randomBytes(32).toString('base64url');
+      db.prepare(`INSERT INTO users(id,full_name,mobile,username,password_hash,status,upload_token_hash,created_at,updated_at)
+                  VALUES(?,?,?,?,?,'pending',?,?,?)`)
+        .run(id, fullName, mobile, username, hashPassword(password), sha256(uploadToken), now(), now());
       notify('admin', null, 'account_request', 'طلب فتح حساب جديد',
         `وصل طلب فتح حساب من ${fullName} (${mobile}) بانتظار رفع الهوية`, id);
       audit('public', id, fullName, 'register', username, 'ok', ip);
       return send(res, 201, {
         requestId: id, userId: id, status: 'pending', accountStatus: 'pending',
-        username, whatsappUrl: WHATSAPP_URL,
+        username, whatsappUrl: WHATSAPP_URL, uploadToken,
       });
     }
 
@@ -1515,16 +1599,28 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && seg.length === 5 && seg[0] === 'api' && seg[1] === 'public' &&
         seg[2] === 'register' && seg[4] === 'id-document') {
       if (rateLimited('id-upload', ip, 30, 60 * 60 * 1000)) return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
-      const row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
+      let row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
       if (!row) return err(res, 404, 'طلب التسجيل غير موجود');
-      if (!['pending', 'verifying', 'needs_data', 'approved'].includes(row.status)) {
+      if (!['pending', 'verifying', 'needs_data'].includes(row.status)) {
         return err(res, 409, 'لا يمكن رفع الهوية لهذا الطلب في حالته الحالية', { accountStatus: row.status });
+      }
+      if (!uploadTokenOk(row, req)) {
+        return err(res, 401, 'رمز رفع الهوية غير صحيح، سجّل الدخول من جديد', { code: 'UPLOAD_TOKEN_INVALID' });
       }
       const docType = String(req.headers['x-doc-type'] || '');
       if (!['id_front', 'id_back', 'id_card', 'passport'].includes(docType)) {
         return err(res, 400, 'حدد وجه الهوية: الوجه الأمامي أو الوجه الخلفي');
       }
       const buf = await readBody(req, MAX_DOC_BYTES);
+      // Re-read after body parse: status/token may have changed mid-upload.
+      row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]);
+      if (!row) return err(res, 404, 'طلب التسجيل غير موجود');
+      if (!['pending', 'verifying', 'needs_data'].includes(row.status)) {
+        return err(res, 409, 'لا يمكن رفع الهوية لهذا الطلب في حالته الحالية', { accountStatus: row.status });
+      }
+      if (!uploadTokenOk(row, req)) {
+        return err(res, 401, 'رمز رفع الهوية غير صحيح، سجّل الدخول من جديد', { code: 'UPLOAD_TOKEN_INVALID' });
+      }
       if (!buf.length) return err(res, 400, 'لم يتم استلام صورة الوثيقة');
       const img = sniffImage(buf);
       if (!img) return err(res, 400, 'الصورة غير صالحة، ارفع صورة JPEG أو PNG أو WebP');
@@ -1539,7 +1635,7 @@ const server = http.createServer(async (req, res) => {
       const sides = docSides(row.id);
       const complete = sides.hasDocument;
       if (complete) {
-        if (row.status !== 'approved') db.prepare("UPDATE users SET status='verifying', status_reason=NULL, updated_at=? WHERE id=?").run(now(), row.id);
+        db.prepare("UPDATE users SET status='verifying', status_reason=NULL, updated_at=? WHERE id=?").run(now(), row.id);
         notify('admin', null, 'id_uploaded', 'وثيقة هوية جاهزة للمراجعة',
           `رفع ${row.full_name} (${row.mobile}) وجهي الهوية، الطلب قيد التحقق`, row.id);
       }
@@ -1564,8 +1660,7 @@ const server = http.createServer(async (req, res) => {
         ...docSides(row.id),
         ...phoneVerificationState(row),
       };
-      if (row.status === 'approved' && row.customer_number) out.customerNumber = row.customer_number;
-      return send(res, 200, out);
+      return send(res, 200, out); // no customerNumber on unauthenticated status
     }
 
     // POST /api/public/register/:requestId/phone-verification/verify {code}
@@ -1735,6 +1830,7 @@ const server = http.createServer(async (req, res) => {
                   failed_logins=0, locked_until=0, updated_at=? WHERE id=?`)
         .run(hashPassword(password), now(), row.id);
       revokeAllSessions('user', row.id);
+      db.prepare('DELETE FROM device_tokens WHERE user_id=?').run(row.id);
       notify('user', row.id, 'password_reset', 'تم تغيير كلمة المرور',
         'تم تعيين كلمة مرور جديدة لحسابك في وصال، سجّل الدخول بها.', row.id);
       audit('public', row.id, row.full_name, 'password_reset', row.username, 'ok', ip);
@@ -1771,10 +1867,16 @@ const server = http.createServer(async (req, res) => {
         suspended: 'حسابك موقوف مؤقتًا، تواصل مع الإدارة',
       };
       if (row.status !== 'approved') {
-        return err(res, 403, statusMessages[row.status] || 'طلبك قيد المراجعة', {
+        const extra = {
           accountStatus: row.status, status: row.status, statusReason: row.status_reason || null,
           requestId: row.id, whatsappUrl: WHATSAPP_URL, user: publicUser(row),
-        });
+        };
+        // Correct password + still needs ID upload: re-issue the scoped
+        // upload token so existing customers can upload after app update.
+        if (['pending', 'verifying', 'needs_data'].includes(row.status)) {
+          extra.uploadToken = issueUploadToken(row.id);
+        }
+        return err(res, 403, statusMessages[row.status] || 'طلبك قيد المراجعة', extra);
       }
       if (!row.activated) {
         return err(res, 403, 'حسابك معتمد، فعّله أولًا برمز التفعيل المرسل إليك', {
@@ -1793,7 +1895,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ===== user (role=user, approved+activated) =====
-    if (seg[0] === 'api' && seg[1] === 'user' && pathname !== '/api/user/fee-quote') {
+    if (seg[0] === 'api' && seg[1] === 'user' && pathname !== '/api/user/fee-quote' &&
+        pathname !== '/api/user/auth/refresh') {
       const user = authUser(req);
       if (!user) return err(res, 401, 'غير مصرح، سجّل الدخول أولًا');
 
@@ -1802,11 +1905,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (method === 'POST' && pathname === '/api/user/logout') {
         revokeSession(user._sid);
+        db.prepare('DELETE FROM device_tokens WHERE user_id=?').run(user.id);
         audit('user', user.id, user.full_name, 'logout', user.username, 'ok', ip);
         return send(res, 200, { ok: true });
       }
       if (method === 'POST' && pathname === '/api/user/logout-all') {
         const revoked = revokeAllSessions('user', user.id);
+        db.prepare('DELETE FROM device_tokens WHERE user_id=?').run(user.id);
         db.prepare('UPDATE users SET token_version=token_version+1 WHERE id=?').run(user.id);
         audit('user', user.id, user.full_name, 'logout_all', user.username, 'ok', ip, { revoked });
         return send(res, 200, { ok: true, revoked });
@@ -1919,7 +2024,7 @@ const server = http.createServer(async (req, res) => {
         if (fromAccount && !accountRe.test(fromAccount)) return err(res, 400, 'رقم حسابك غير صحيح');
         if (toAccount && !accountRe.test(toAccount)) return err(res, 400, 'رقم حساب المستفيد غير صحيح');
         const amount = Number(b.amount);
-        if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) return err(res, 400, 'أدخل مبلغًا صحيحًا أكبر من صفر');
+        if (!Number.isFinite(amount) || round2(amount) <= 0 || amount > 100000000) return err(res, 400, 'أدخل مبلغًا صحيحًا أكبر من صفر');
         if (b.currency !== undefined && String(b.currency).toUpperCase() !== CURRENCY) {
           return err(res, 400, 'العملة المدعومة هي الريال اليمني فقط (YER)');
         }
@@ -2311,16 +2416,35 @@ const server = http.createServer(async (req, res) => {
 
     // ===== admin setup/login (first-run master admin; credentials entered by owner, never hardcoded) =====
     if (method === 'POST' && pathname === '/api/admin/setup') {
-      if (!setupRequired()) return err(res, 409, 'تم إعداد حساب الإدارة مسبقًا');
+      if (rateLimited('admin-setup', ip, 10, 15 * 60 * 1000)) return err(res, 429, 'محاولات كثيرة، حاول لاحقًا');
       const b = await readJson(req);
+      // Optional owner setup token (env): timing-safe compare when configured.
+      const setupToken = (process.env.WESAL_SETUP_TOKEN || '').trim();
+      if (setupToken) {
+        const presented = String(req.headers['x-setup-token'] || b.setupToken || '');
+        const a = Buffer.from(sha256(presented));
+        const bb = Buffer.from(sha256(setupToken));
+        if (!presented || a.length !== bb.length || !crypto.timingSafeEqual(a, bb)) {
+          return err(res, 403, 'رمز الإعداد غير صحيح', { code: 'SETUP_TOKEN_INVALID' });
+        }
+      }
+      // Fail closed: backup configured but restore failed -> never serve a
+      // fresh setup on an empty DB (that would be a takeover of the real one).
+      if (persistence.isRestoreFailed()) {
+        return err(res, 503, 'تعذّرت استعادة النسخة الاحتياطية، الإعداد موقوف مؤقتًا', { code: 'RESTORE_FAILED' });
+      }
       const username = str(b.username, 50);
       const fullName = str(b.fullName, 100);
       const password = typeof b.password === 'string' ? b.password : '';
       if (!validUsername(username)) return err(res, 400, 'اسم المستخدم: 3-30 حرفًا (حروف وأرقام و _ . -)');
       if (!strongPassword(password)) return err(res, 400, STRONG_MSG);
+      // Atomic: emptiness re-checked inside the INSERT itself, after body
+      // parse — two concurrent setups cannot both win.
       const info = db.prepare(`INSERT INTO employees(username,full_name,password_hash,role,must_change_password,created_at,updated_at,last_login_at)
-                               VALUES(?,?,?,'super_admin',1,?,?,?)`)
+                               SELECT ?,?,?,'super_admin',1,?,?,?
+                               WHERE NOT EXISTS (SELECT 1 FROM employees)`)
         .run(username, fullName, hashPassword(password), now(), now(), now());
+      if (!info.changes) return err(res, 409, 'تم إعداد حساب الإدارة مسبقًا');
       const emp = db.prepare('SELECT * FROM employees WHERE id=?').get(info.lastInsertRowid);
       const sess = createSession('employee', emp.id, req, b, EMPLOYEE_SESSION_TTL_MS, emp.token_version); const sid = sess.id;
       audit('employee', emp.id, username, 'admin_setup', username, 'ok', ip);
@@ -2375,6 +2499,17 @@ const server = http.createServer(async (req, res) => {
         return err(res, 403, 'يجب تغيير كلمة المرور أولًا', { code: 'PASSWORD_CHANGE_REQUIRED', mustChangePassword: true });
       }
 
+      if (method === 'GET' && pathname === '/api/admin/health') {
+        if (need('settings.manage')) return;
+        return send(res, 200, {
+          service: 'wesal-server', status: 'ok', version: VERSION, demo: true,
+          backup: persistence.getStatus(),
+          push: { configured: fcm.configured(),
+            userDevices: db.prepare('SELECT COUNT(*) n FROM device_tokens WHERE length(token)>40').get().n,
+            adminDevices: db.prepare('SELECT COUNT(*) n FROM employee_device_tokens WHERE length(token)>40').get().n,
+            last: fcm.getLastResult(), key: fcm.keyInfo ? fcm.keyInfo() : null },
+        });
+      }
       if (method === 'GET' && pathname === '/api/admin/me') {
         return send(res, 200, { employee: employeeItem(emp), admin: employeeItem(emp), ...employeeItem(emp) });
       }
@@ -2402,11 +2537,13 @@ const server = http.createServer(async (req, res) => {
       }
       if (method === 'POST' && pathname === '/api/admin/logout') {
         revokeSession(emp._sid);
+        db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(emp.id);
         audit('employee', emp.id, emp.username, 'logout', emp.username, 'ok', ip);
         return send(res, 200, { ok: true });
       }
       if (method === 'POST' && pathname === '/api/admin/logout-all') {
         const revoked = revokeAllSessions('employee', emp.id);
+        db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(emp.id);
         db.prepare('UPDATE employees SET token_version=token_version+1 WHERE id=?').run(emp.id);
         audit('employee', emp.id, emp.username, 'logout_all', emp.username, 'ok', ip, { revoked });
         return send(res, 200, { ok: true, revoked });
@@ -2502,11 +2639,11 @@ const server = http.createServer(async (req, res) => {
           const notes = db.prepare('SELECT * FROM customer_notes WHERE user_id=? ORDER BY id DESC').all(row.id)
             .map((n) => ({ id: n.id, employeeName: n.employee_name, note: n.note, createdAt: n.created_at }));
           const transfers = db.prepare('SELECT * FROM transfers WHERE user_id=? ORDER BY id DESC LIMIT 50')
-            .all(row.id).map((t) => transferItem(t));
+            .all(row.id).map((t) => transferItem(t, { maskAccounts: true }));
           return send(res, 200, { customer: customerItem(row), documents, notes, transfers });
         }
         if (method === 'GET' && seg.length === 5 && seg[4] === 'document') {
-          if (need('customers.view')) return;
+          if (need('customers.documents')) return;
           const doc = db.prepare('SELECT * FROM documents WHERE user_id=? AND data IS NOT NULL ORDER BY id DESC LIMIT 1').get(row.id);
           if (!doc) return err(res, 404, 'لا توجد وثيقة هوية لهذا العميل');
           audit('employee', emp.id, emp.username, 'document_view', row.id, 'ok', ip);
@@ -2519,7 +2656,7 @@ const server = http.createServer(async (req, res) => {
           return res.end(data);
         }
         if (method === 'GET' && seg.length === 6 && seg[4] === 'documents') {
-          if (need('customers.view')) return;
+          if (need('customers.documents')) return;
           const doc = db.prepare('SELECT * FROM documents WHERE id=? AND user_id=?')
             .get(parseInt(seg[5], 10) || 0, row.id);
           const data = doc && doc.data ? Buffer.from(doc.data)
@@ -2547,9 +2684,11 @@ const server = http.createServer(async (req, res) => {
         // POST /api/admin/customers/:id/password-reset-code — issue 6-digit
         // reset code; admin sends via returned WhatsApp link. Hashed only.
         if (method === 'POST' && seg.length === 5 && seg[4] === 'password-reset-code') {
-          if (!hasPerm(emp, 'customers.review') && !hasPerm(emp, 'activation.manage')) {
-            return err(res, 403, 'ليس لديك صلاحية تنفيذ هذا الإجراء',
-              { code: 'FORBIDDEN', permission: 'customers.review', role: emp.role });
+          if (need('customers.reset_code')) return; // admin+super only, NOT reviewer
+          const freshRow = db.prepare('SELECT * FROM users WHERE id=?').get(row.id) || row;
+          if (!freshRow.password_reset_requested_at) {
+            return err(res, 409, 'لا يوجد طلب استعادة كلمة مرور من هذا العميل',
+              { code: 'NO_RESET_REQUEST' });
           }
           const issued = issueActivationCode(row.id, emp.username, 'password_reset');
           audit('employee', emp.id, emp.username, 'password_reset_issue', row.id, 'ok', ip);
@@ -2589,7 +2728,7 @@ const server = http.createServer(async (req, res) => {
           });
         }
         if (method === 'DELETE' && seg.length === 4) {
-          if (need('customers.review')) return;
+          if (need('customers.delete')) return; // admin+super only, NOT reviewer
           const docs = db.prepare('SELECT file_path FROM documents WHERE user_id=?').all(row.id);
           const del = (sql) => { try { db.prepare(sql).run(row.id); } catch { /* table may not exist */ } };
           del('DELETE FROM transfer_status_history WHERE transfer_id IN (SELECT id FROM transfers WHERE user_id=?)');
@@ -2618,6 +2757,8 @@ const server = http.createServer(async (req, res) => {
         if (method === 'POST' && statusAction !== undefined) {
           if (need('customers.review')) return;
           const b = await readJson(req);
+          const row = db.prepare('SELECT * FROM users WHERE id=?').get(seg[3]); // re-read after body parse
+          if (!row) return err(res, 404, 'العميل غير موجود');
           const next = statusAction || str(b.status, 32);
           const reason = str(b.reason, 500) || null;
           if (!ACCOUNT_STATUSES.includes(next)) return err(res, 400, 'حالة الحساب غير صحيحة');
@@ -2630,14 +2771,13 @@ const server = http.createServer(async (req, res) => {
           }
           let activation = null;
           let customerNumber = row.customer_number;
-          if (next === 'approved') {
-            customerNumber = customerNumber || newCustomerNumber();
-            if (!row.activated) activation = issueActivationCode(row.id, emp.username);
-          }
-          db.prepare(`UPDATE users SET status=?, status_reason=?, customer_number=?,
+          if (next === 'approved') customerNumber = customerNumber || newCustomerNumber();
+          const cas = db.prepare(`UPDATE users SET status=?, status_reason=?, customer_number=?,
                       approved_at=CASE WHEN ?='approved' THEN COALESCE(approved_at,?) ELSE approved_at END,
-                      updated_at=? WHERE id=?`)
-            .run(next, reason, customerNumber, next, now(), now(), row.id);
+                      updated_at=? WHERE id=? AND status=?`)
+            .run(next, reason, customerNumber, next, now(), now(), row.id, row.status);
+          if (!cas.changes) return err(res, 409, 'تغيّرت حالة العميل أثناء التنفيذ، حدّث وحاول مرة أخرى');
+          if (next === 'approved' && !row.activated) activation = issueActivationCode(row.id, emp.username);
           if (next === 'suspended' || next === 'rejected') revokeAllSessions('user', row.id);
           const labels = {
             approved: 'تم اعتماد حسابك', rejected: 'تم رفض طلب فتح الحساب',
@@ -2686,7 +2826,7 @@ const server = http.createServer(async (req, res) => {
           reconciliation[s] = { count: r.n, amount: round2(r.amount), fees: round2(r.fees), total: round2(r.total) };
         }
         return send(res, 200, {
-          items: rows.slice(0, 200).map((t) => transferItem(t, { user: true })),
+          items: rows.slice(0, 200).map((t) => transferItem(t, { user: true, maskAccounts: true })),
           reconciliation, currency: CURRENCY,
         });
       }
@@ -2703,9 +2843,12 @@ const server = http.createServer(async (req, res) => {
       if (seg.length >= 4 && seg[2] === 'transfers') {
         const t = db.prepare('SELECT * FROM transfers WHERE id=?').get(parseInt(seg[3], 10) || 0);
         if (!t) return err(res, 404, 'التحويل غير موجود');
+        const fullAccounts = hasPerm(emp, 'transfers.execute') ||
+          emp.role === 'admin' || emp.role === 'super_admin';
         if (method === 'GET' && seg.length === 4) {
           if (need('transfers.view')) return;
-          return send(res, 200, transferItem(t, { history: true, user: true }));
+          return send(res, 200, transferItem(t,
+            { history: true, user: true, maskAccounts: !fullAccounts }));
         }
         if (method === 'GET' && seg.length === 5 && (seg[4] === 'receipt' || seg[4] === 'receipt.pdf')) {
           if (need('transfers.view')) return;
@@ -2726,10 +2869,13 @@ const server = http.createServer(async (req, res) => {
           }
           db.prepare('UPDATE transfers SET assigned_to=?, updated_at=? WHERE id=?').run(assigneeId, now(), t.id);
           audit('employee', emp.id, emp.username, 'transfer_assign', t.reference, 'ok', ip, { assignedTo: assigneeId });
-          return send(res, 200, transferItem(db.prepare('SELECT * FROM transfers WHERE id=?').get(t.id), { history: true, user: true }));
+          return send(res, 200, transferItem(db.prepare('SELECT * FROM transfers WHERE id=?').get(t.id),
+            { history: true, user: true, maskAccounts: !fullAccounts }));
         }
         if (method === 'POST' && seg.length === 5 && seg[4] === 'status') {
           const b = await readJson(req);
+          const t = db.prepare('SELECT * FROM transfers WHERE id=?').get(parseInt(seg[3], 10) || 0);
+          if (!t) return err(res, 404, 'التحويل غير موجود');
           const next = str(b.status, 32);
           if (!TRANSFER_STATUSES.includes(next) || next === 'submitted') return err(res, 400, 'حالة التحويل غير صحيحة');
           const perm = ['executing', 'completed', 'failed'].includes(next) ? 'transfers.execute' : 'transfers.review';
@@ -2740,7 +2886,8 @@ const server = http.createServer(async (req, res) => {
           }
           const updated = await changeTransferStatus(t, next, 'employee', emp.id, emp.username,
             str(b.note || b.reason, 500) || null, ip);
-          return send(res, 200, transferItem(updated, { history: true, user: true }));
+          return send(res, 200, transferItem(updated,
+            { history: true, user: true, maskAccounts: !fullAccounts }));
         }
       }
 
@@ -3207,6 +3354,7 @@ const server = http.createServer(async (req, res) => {
         db.prepare('UPDATE employees SET password_hash=?, must_change_password=1, token_version=token_version+1, updated_at=? WHERE id=?')
           .run(hashPassword(pw), now(), target.id);
         revokeAllSessions('employee', target.id);
+        db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(target.id);
         audit('employee', emp.id, emp.username, 'employee_reset_password', target.username, 'ok', ip);
         return send(res, 200, { ok: true });
       }
@@ -3222,6 +3370,7 @@ const server = http.createServer(async (req, res) => {
           }
           db.prepare('UPDATE employees SET is_active=0, token_version=token_version+1, updated_at=? WHERE id=?').run(now(), target.id);
           revokeAllSessions('employee', target.id);
+          db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(target.id);
           audit('employee', emp.id, emp.username, 'employee_deactivate', target.username, 'ok', ip);
           return send(res, 200, { ok: true, active: false });
         }
@@ -3242,7 +3391,13 @@ const server = http.createServer(async (req, res) => {
           .run(b.fullName !== undefined ? str(b.fullName, 100) : target.full_name, role,
             b.active !== undefined ? (b.active ? 1 : 0) : target.is_active,
             passwordHash, mustChange, now(), target.id);
-        if (b.active === false) revokeAllSessions('employee', target.id);
+        if (b.active === false) {
+          revokeAllSessions('employee', target.id);
+          db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(target.id);
+        }
+        if (b.password !== undefined) {
+          db.prepare('DELETE FROM employee_device_tokens WHERE employee_id=?').run(target.id);
+        }
         audit('employee', emp.id, emp.username, 'employee_update', target.username, role, ip);
         return send(res, 200, employeeItem(db.prepare('SELECT * FROM employees WHERE id=?').get(target.id)));
       }
@@ -3371,6 +3526,15 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/admin/settings' && (method === 'PUT' || method === 'PATCH')) {
         if (need('settings.manage')) return;
         const b = await readJson(req);
+        if (b.appVersion !== undefined) {
+          if (updateUrlChangeForbidden(emp, b.appVersion || {})) {
+            return err(res, 403, 'تغيير رابط التحديث للمدير العام فقط',
+              { code: 'FORBIDDEN', permission: 'super_admin', role: emp.role });
+          }
+          if (!validUpdateUrl(str((b.appVersion || {}).updateUrl, 1000).trim())) {
+            return err(res, 400, 'رابط التحديث غير مسموح: يجب أن يكون https من muse.ai أو github.com');
+          }
+        }
         if (b.maintenance !== undefined || b.maintenanceMode !== undefined ||
             b.maintenanceMessage !== undefined) {
           const m = (b.maintenance && typeof b.maintenance === 'object') ? b.maintenance : {};
@@ -3395,10 +3559,11 @@ const server = http.createServer(async (req, res) => {
       if (pathname === '/api/admin/app-version' && (method === 'PUT' || method === 'PATCH' || method === 'POST')) {
         if (need('settings.manage')) return;
         const v = await readJson(req);
-        if (str(v.updateUrl, 1000).trim() && !/^https?:\/\//i.test(str(v.updateUrl, 1000).trim())) {
-          return err(res, 400, 'رابط التحميل يجب أن يبدأ بـ http:// أو https://');
+        if (updateUrlChangeForbidden(emp, v)) {
+          return err(res, 403, 'تغيير رابط التحديث للمدير العام فقط',
+            { code: 'FORBIDDEN', permission: 'super_admin', role: emp.role });
         }
-        saveAppVersion(v);
+        saveAppVersion(v); // validates https + host allowlist (400 on reject)
         audit('employee', emp.id, emp.username, 'app_version_update', 'app_version', 'ok', ip);
         return send(res, 200, { ok: true, appVersion: appVersionInfo() });
       }
@@ -3408,6 +3573,9 @@ const server = http.createServer(async (req, res) => {
         // admin app contract: ?type=transfers|customers|fees|audit&format=csv|xlsx|pdf&from=&to=
         if (need('reports.view')) return;
         const type = url.searchParams.get('type') || 'transfers';
+        const typePerm = { audit: 'audit.view', customers: 'customers.view',
+          transfers: 'transfers.view', fees: 'transfers.view' }[type] || 'transfers.view';
+        if (need(typePerm)) return;
         const format = (url.searchParams.get('format') || 'csv').toLowerCase();
         const fromDate = url.searchParams.get('from'); const toDate = url.searchParams.get('to');
         const inRange = (ts) => (!fromDate || ts >= fromDate) && (!toDate || ts <= toDate + 'T23:59:59.999Z');
@@ -3435,9 +3603,13 @@ const server = http.createServer(async (req, res) => {
             .filter((t) => inRange(t.created_at))
             .map((t) => {
               const u = db.prepare('SELECT full_name,mobile FROM users WHERE id=?').get(t.user_id) || {};
+              const full = hasPerm(emp, 'transfers.execute') ||
+                emp.role === 'admin' || emp.role === 'super_admin';
               return [t.reference, t.created_at, u.full_name || '', u.mobile || '',
-                (bankById(t.from_bank_id) || {}).name_ar || t.from_bank_id, t.from_account,
-                (bankById(t.to_bank_id) || {}).name_ar || t.to_bank_id, t.to_account,
+                (bankById(t.from_bank_id) || {}).name_ar || t.from_bank_id,
+                full ? t.from_account : maskAccount(t.from_account),
+                (bankById(t.to_bank_id) || {}).name_ar || t.to_bank_id,
+                full ? t.to_account : maskAccount(t.to_account),
                 t.beneficiary_name, t.amount, t.fee, t.total, t.status, t.completed_at || ''];
             });
         }
@@ -3457,6 +3629,7 @@ const server = http.createServer(async (req, res) => {
       if (method === 'GET' && seg.length === 4 && seg[2] === 'reports' &&
           ['transfers.csv', 'transfers.xlsx', 'transfers.pdf', 'summary'].includes(seg[3])) {
         if (need('reports.view')) return;
+        if (need('transfers.view')) return;
         const status = url.searchParams.get('status');
         const fromDate = url.searchParams.get('from'); const toDate = url.searchParams.get('to');
         let rows = db.prepare('SELECT * FROM transfers ORDER BY id DESC LIMIT 5000').all();
@@ -3476,9 +3649,13 @@ const server = http.createServer(async (req, res) => {
           'Beneficiary', 'Amount YER', 'Fee YER', 'Total YER', 'Status', 'Completed At'];
         const dataRows = rows.map((t) => {
           const u = db.prepare('SELECT full_name,mobile FROM users WHERE id=?').get(t.user_id) || {};
+          const full = hasPerm(emp, 'transfers.execute') ||
+            emp.role === 'admin' || emp.role === 'super_admin';
           return [t.reference, t.created_at, u.full_name || '', u.mobile || '',
-            (bankById(t.from_bank_id) || {}).name_ar || t.from_bank_id, t.from_account,
-            (bankById(t.to_bank_id) || {}).name_ar || t.to_bank_id, t.to_account,
+            (bankById(t.from_bank_id) || {}).name_ar || t.from_bank_id,
+            full ? t.from_account : maskAccount(t.from_account),
+            (bankById(t.to_bank_id) || {}).name_ar || t.to_bank_id,
+            full ? t.to_account : maskAccount(t.to_account),
             t.beneficiary_name, t.amount, t.fee, t.total, t.status, t.completed_at || ''];
         });
         if (seg[3] === 'transfers.csv') {
@@ -3544,6 +3721,7 @@ const server = http.createServer(async (req, res) => {
     return err(res, 404, 'المسار غير موجود');
   } catch (e) {
     if (e && e.status === 413) return err(res, 413, 'حجم الملف كبير جدًا، الحد الأقصى 10 ميجابايت');
+    if (e && e.expose && e.status) return err(res, e.status, e.message);
     if (e && e.status === 400) return err(res, 400, 'بيانات غير صحيحة');
     console.error(e);
     if (!res.headersSent) return err(res, 500, 'حدث خطأ في الخادم، حاول لاحقًا');
@@ -3582,4 +3760,5 @@ module.exports = {
   receiptData, verifyAuditChain, ROLE_PERMISSIONS, ROLES,
   ACCOUNT_STATUSES, TRANSFER_STATUSES, TRANSFER_TRANSITIONS, WHATSAPP_URL,
   bankIntegration: bank, BANK_ACCOUNT_STATUSES: bank.BANK_ACCOUNT_STATUSES,
+  validUpdateUrl, saveAppVersion, appVersionInfo, changeTransferStatus,
 };

@@ -7,7 +7,7 @@
   "name": "wesal-server",
   "scripts": {
     "start": "node src/boot.js",
-    "test": "node test/smoke.js && node test/security.js && node test/bank-linking.js && node test/phone-verification.js && node test/refresh-backup.js"
+    "test": "node test/smoke.js && node test/security.js && node test/bank-linking.js && node test/phone-verification.js && node test/refresh-backup.js && node test/security-fixes-2026-12-14.js"
   },
   "version": "1.0.3",
   "dependencies": {

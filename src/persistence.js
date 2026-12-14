@@ -19,7 +19,13 @@
  *  3. A fresh empty DB must never overwrite a good remote snapshot
  *     (restore transiently failed → first snapshot would destroy it).
  *  4. Failures must be visible: status (lastUploadAt/lastError with the
- *     S3 error code, no secrets) is exposed on /api/health.
+ *     S3 error code, no secrets) is exposed on the admin-only health route.
+ *  5. Snapshots are AES-256-GCM encrypted (key from WESAL_BACKUP_KEY, else
+ *     JWT_SECRET env). Legacy plaintext snapshots restore once for migration;
+ *     every new snapshot is encrypted. A tampered snapshot fails restore.
+ *  6. Fail closed: when backup is configured but restore FAILED (bad creds,
+ *     tamper, timeout, http endpoint), the DB lineage is 'failed' — admin
+ *     setup is refused (503) and snapshots never overwrite the remote copy.
  *
  * Enable by setting env: BACKUP_S3_ENDPOINT, BACKUP_S3_BUCKET,
  * S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (optional BACKUP_S3_KEY,
@@ -47,6 +53,9 @@ function backupConfig(env = process.env) {
   const accessKey = (env.S3_ACCESS_KEY_ID || '').trim();
   const secretKey = (env.S3_SECRET_ACCESS_KEY || '').trim();
   if (!endpoint || !bucket || !accessKey || !secretKey) return null;
+  // Force https: an explicit http:// endpoint is configured-but-invalid
+  // (fail closed on restore/snapshot), never silently downgraded.
+  const insecure = /^http:\/\//i.test(endpoint);
   if (!/^https?:\/\//i.test(endpoint)) endpoint = 'https://' + endpoint;
   // Tolerate endpoint pasted with the bucket already in the path
   // (…backblazeb2.com/nirav-backup) — otherwise the object path doubles
@@ -57,7 +66,7 @@ function backupConfig(env = process.env) {
   } catch { /* keep as-is; signing will surface the error */ }
   const envRegion = (env.BACKUP_S3_REGION || '').trim();
   return {
-    endpoint, bucket, accessKey, secretKey,
+    endpoint, bucket, accessKey, secretKey, insecure,
     region: (envRegion && envRegion !== 'auto') ? envRegion : deriveRegion(endpoint),
     key: env.BACKUP_S3_KEY || 'wesal-backup/wesal.db',
     intervalSec: Math.max(60, parseInt(env.BACKUP_INTERVAL_SEC || '300', 10) || 300),
@@ -93,8 +102,19 @@ const status = {
   lastError: null, lastErrorAt: null,
   lastRestoreAt: null, lastRestoreResult: null,
   uploads: 0, failures: 0,
+  // lineage: unknown|not-configured|local|restored|no-snapshot|failed.
+  // 'failed' = backup configured but restore failed -> setup + snapshot
+  // are refused so a fresh DB can never take over / overwrite the real one.
+  lineage: 'unknown', restoreFailed: false,
 };
 function getStatus() { return { ...status }; }
+function isRestoreFailed() { return !!status.restoreFailed; }
+function markRestoreFailed(reason) {
+  status.lineage = 'failed';
+  status.restoreFailed = true;
+  status.lastRestoreResult = 'failed';
+  recordError(new Error(reason || 'backup restore failed'));
+}
 function recordError(e) {
   status.lastError = String(e && e.message || e).slice(0, 300);
   status.lastErrorAt = new Date().toISOString();
@@ -112,8 +132,58 @@ async function s3ErrorCode(r) {
   } catch { return ''; }
 }
 
-async function uploadSnapshot(cfg, file, fetchImpl = fetch) {
-  const body = fs.readFileSync(file);
+/* ---- snapshot encryption: AES-256-GCM ----
+ * Wire format: magic 'WESALBK1' (8) | iv (12) | auth tag (16) | ciphertext.
+ * Key: sha256 domain-separated derivation from WESAL_BACKUP_KEY env, else
+ * JWT_SECRET env (render.yaml generateValue -> always present in prod).
+ * No key env -> refuse to upload plaintext (snapshot fails, recorded). */
+const SNAPSHOT_MAGIC = Buffer.from('WESALBK1', 'ascii');
+const SQLITE_MAGIC = 'SQLite format 3';
+function backupKey(env = process.env) {
+  const secret = (env.WESAL_BACKUP_KEY || '').trim() || (env.JWT_SECRET || '').trim();
+  if (!secret) return null;
+  return crypto.createHash('sha256').update('wesal-backup-snapshot-v1:' + secret).digest();
+}
+function encryptSnapshot(plain, env = process.env) {
+  const key = backupKey(env);
+  if (!key) throw new Error('backup encryption key missing (set WESAL_BACKUP_KEY or JWT_SECRET)');
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return Buffer.concat([SNAPSHOT_MAGIC, iv, cipher.getAuthTag(), enc]);
+}
+/** Decrypt new format; accept legacy plaintext SQLite ONCE for migration
+ *  (next snapshot is encrypted). Tampered/unknown data throws. */
+function decryptSnapshot(buf, env = process.env) {
+  if (buf.length >= SNAPSHOT_MAGIC.length &&
+      buf.subarray(0, SNAPSHOT_MAGIC.length).equals(SNAPSHOT_MAGIC)) {
+    const key = backupKey(env);
+    if (!key) throw new Error('backup encryption key missing (set WESAL_BACKUP_KEY or JWT_SECRET)');
+    const iv = buf.subarray(8, 20);
+    const tag = buf.subarray(20, 36);
+    const enc = buf.subarray(36);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    let plain;
+    try {
+      plain = Buffer.concat([decipher.update(enc), decipher.final()]);
+    } catch {
+      throw new Error('backup snapshot failed authentication (tampered or wrong key)');
+    }
+    if (plain.length < 100 || plain.subarray(0, 15).toString() !== SQLITE_MAGIC) {
+      throw new Error('decrypted backup snapshot is not a SQLite database');
+    }
+    return plain;
+  }
+  if (buf.length >= 100 && buf.subarray(0, 15).toString() === SQLITE_MAGIC) {
+    return buf; // legacy plaintext snapshot: migration path, re-encrypted on next snapshot
+  }
+  throw new Error('backup snapshot is not a recognized WESAL snapshot');
+}
+
+async function uploadSnapshot(cfg, file, fetchImpl = fetch, env = process.env) {
+  if (cfg.insecure) throw new Error('backup endpoint must use https');
+  const body = encryptSnapshot(fs.readFileSync(file), env);
   const hash = crypto.createHash('sha256').update(body).digest('hex');
   const url = objectUrl(cfg);
   const headers = { ...s3Sign('PUT', url, hash, cfg),
@@ -136,7 +206,8 @@ async function headSnapshot(cfg, fetchImpl = fetch) {
   return { bytes: len || null };
 }
 
-async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
+async function downloadSnapshot(cfg, destFile, fetchImpl = fetch, env = process.env) {
+  if (cfg.insecure) throw new Error('backup endpoint must use https');
   const url = objectUrl(cfg);
   const emptyHash = crypto.createHash('sha256').update('').digest('hex');
   const r = await fetchImpl(url, { method: 'GET', headers: s3Sign('GET', url, emptyHash, cfg),
@@ -149,10 +220,7 @@ async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
     // a real failure — surface it, do NOT pretend the bucket is empty.
     throw new Error(`backup download HTTP ${r.status} ${code}`.trim());
   }
-  const buf = Buffer.from(await r.arrayBuffer());
-  if (buf.length < 100 || buf.subarray(0, 15).toString() !== 'SQLite format 3') {
-    throw new Error('backup snapshot is not a SQLite database');
-  }
+  const buf = decryptSnapshot(Buffer.from(await r.arrayBuffer()), env);
   fs.mkdirSync(path.dirname(destFile), { recursive: true });
   fs.writeFileSync(destFile + '.restore-tmp', buf);
   fs.renameSync(destFile + '.restore-tmp', destFile);
@@ -160,27 +228,38 @@ async function downloadSnapshot(cfg, destFile, fetchImpl = fetch) {
 }
 
 /** Restore before the DB is opened. Returns true when a snapshot was
- *  restored. NEVER throws: any backup failure logs + records status and
- *  the app starts fresh — persistence must never take the server down. */
+ *  restored. NEVER throws. When backup is configured but restore fails,
+ *  lineage becomes 'failed' (fail closed: no fresh setup, no snapshot
+ *  overwrite) instead of silently starting fresh. A genuinely missing
+ *  snapshot (404/NoSuchKey) is a legitimate first run. */
 async function restoreIfNeeded(dataDir, env = process.env, fetchImpl = fetch) {
   const cfg = backupConfig(env);
   status.configured = !!cfg;
-  if (!cfg) { status.lastRestoreResult = 'not-configured'; return false; }
+  if (!cfg) {
+    status.lastRestoreResult = 'not-configured';
+    status.lineage = 'not-configured'; status.restoreFailed = false;
+    return false;
+  }
   status.lastRestoreAt = new Date().toISOString();
   try {
+    if (cfg.insecure) throw new Error('backup endpoint must use https');
     const dbFile = path.join(dataDir, 'wesal.db');
     if (fs.existsSync(dbFile) && fs.statSync(dbFile).size > 0) {
       status.lastRestoreResult = 'local-db-exists';
+      status.lineage = 'local'; status.restoreFailed = false;
       return false;
     }
-    const ok = await downloadSnapshot(cfg, dbFile, fetchImpl);
+    const ok = await downloadSnapshot(cfg, dbFile, fetchImpl, env);
     status.lastRestoreResult = ok ? 'restored' : 'no-snapshot';
+    status.lineage = ok ? 'restored' : 'no-snapshot';
+    status.restoreFailed = false;
     if (ok) console.log('[persistence] database restored from backup snapshot');
     return ok;
   } catch (e) {
     status.lastRestoreResult = 'failed';
+    status.lineage = 'failed'; status.restoreFailed = true;
     recordError(e);
-    console.error('[persistence] restore failed, starting fresh:', e.message);
+    console.error('[persistence] restore FAILED (fail-closed: setup/snapshot refused):', e.message);
     return false;
   }
 }
@@ -195,6 +274,15 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
   const cfg = backupConfig(env);
   status.configured = !!cfg;
   if (!cfg) return null;
+  if (cfg.insecure) {
+    // Configured but http: fail closed exactly like a failed restore.
+    if (status.lineage !== 'local' && status.lineage !== 'restored') {
+      status.lineage = 'failed'; status.restoreFailed = true;
+    }
+    recordError(new Error('backup endpoint must use https'));
+    console.error('[persistence] BACKUP_S3_ENDPOINT must use https — backups disabled (fail-closed)');
+    return null;
+  }
   let running = false;
   let pendingTimer = null;
   let shuttingDown = false;
@@ -208,6 +296,12 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
     running = true;
     const tmp = path.join(dataDir, 'backup-snapshot.db');
     try {
+      // Fail closed: a DB whose restore failed is not restored lineage —
+      // never snapshot it over the real remote copy.
+      if (status.restoreFailed) {
+        console.error('[persistence] skipping snapshot: restore failed earlier (fail-closed)');
+        return false;
+      }
       // Guard: never let a fresh empty DB (master admin not set up yet, e.g.
       // restore just failed) overwrite an existing remote snapshot.
       if (localEmployeeCount() === 0) {
@@ -221,10 +315,10 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
       db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
       let bytes;
       try {
-        bytes = await uploadSnapshot(cfg, tmp, fetchImpl);
+        bytes = await uploadSnapshot(cfg, tmp, fetchImpl, env);
       } catch (e) {
         await new Promise((r) => setTimeout(r, 2000)); // one retry
-        bytes = await uploadSnapshot(cfg, tmp, fetchImpl);
+        bytes = await uploadSnapshot(cfg, tmp, fetchImpl, env);
       }
       // Verify the object really landed (size match when reported).
       const head = await headSnapshot(cfg, fetchImpl).catch(() => null);
@@ -289,4 +383,5 @@ function startBackups(db, dataDir, env = process.env, fetchImpl = fetch) {
 }
 
 module.exports = { backupConfig, deriveRegion, s3Sign, uploadSnapshot, downloadSnapshot,
-  headSnapshot, restoreIfNeeded, startBackups, scheduleSnapshot, snapshotNow, getStatus };
+  headSnapshot, restoreIfNeeded, startBackups, scheduleSnapshot, snapshotNow, getStatus,
+  isRestoreFailed, markRestoreFailed, encryptSnapshot, decryptSnapshot, backupKey };

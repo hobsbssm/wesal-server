@@ -18,20 +18,30 @@ const persistence = require('../src/persistence');
     const r1 = await h.call('POST', '/api/admin/auth/refresh', { refreshToken: rt1 });
     h.check('refresh ok + new pair', r1.status === 200 && !!r1.json.token &&
       !!r1.json.refreshToken && r1.json.refreshToken !== rt1, r1.json);
-    const reuse = await h.call('POST', '/api/admin/auth/refresh', { refreshToken: rt1 });
-    h.check('old refresh token rejected after rotation', reuse.status === 401, reuse.json);
     const me = await h.call('GET', '/api/admin/me', undefined, r1.json.token);
     h.check('refreshed access token works', me.status === 200, me.json);
     const bad = await h.call('POST', '/api/admin/auth/refresh', { refreshToken: 'x'.repeat(40) });
     h.check('garbage refresh 401', bad.status === 401, bad.json);
     const wrongType = await h.call('POST', '/api/auth/refresh', { refreshToken: r1.json.refreshToken });
     h.check('employee refresh not usable as user', wrongType.status === 401, wrongType.json);
+    // Replay of the rotated-out token revokes the whole session.
+    const reuse = await h.call('POST', '/api/admin/auth/refresh', { refreshToken: rt1 });
+    h.check('old refresh token rejected after rotation', reuse.status === 401, reuse.json);
+    const meAfter = await h.call('GET', '/api/admin/me', undefined, r1.json.token);
+    h.check('refresh reuse revokes session (access token dead)', meAfter.status === 401, meAfter.json);
+    const refreshAfter = await h.call('POST', '/api/admin/auth/refresh',
+      { refreshToken: r1.json.refreshToken });
+    h.check('refresh reuse revokes session (current refresh dead)', refreshAfter.status === 401, refreshAfter.json);
+    const relogin = await h.call('POST', '/api/admin/login',
+      { username: 'owner1', password: 'Str0ng!Passw0rd' });
+    h.check('re-login after reuse revocation', relogin.status === 200 && !!relogin.json.token, relogin.json);
+    r1.json.token = relogin.json.token;
 
-    // health exposes backup status (not configured in tests)
+    // public health is minimal; detailed health is admin-only
     const health = await h.call('GET', '/api/health');
-    h.check('health backup status present', health.status === 200 &&
-      health.json.backup && health.json.backup.configured === false, health.json);
-    h.check('health setupRequired false', health.json.setupRequired === false, health.json);
+    h.check('public health minimal (no setup/backup/push)', health.status === 200 &&
+      health.json.status === 'ok' && !('setupRequired' in health.json) &&
+      !('backup' in health.json) && !('push' in health.json), health.json);
 
     // pending request status 404 shape (customer resync relies on it)
     const missing = await h.call('GET', '/api/public/register/nope-id/status');
@@ -44,14 +54,14 @@ const persistence = require('../src/persistence');
     h.check('register ok', reg.status === 201, reg.json);
     const rid = reg.json.requestId;
     const upFront = await h.call('POST', `/api/public/register/${rid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_front', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_front', 'x-upload-token': reg.json.uploadToken, 'Content-Type': 'image/png' } });
     h.check('front only: hasFront, not complete, still pending',
       upFront.status === 200 && upFront.json.hasFront === true && upFront.json.hasBack === false &&
       upFront.json.hasDocument === false && upFront.json.status === 'pending', upFront.json);
     const st1 = await h.call('GET', `/api/public/register/${rid}/status`);
     h.check('status exposes sides', st1.json.hasFront === true && st1.json.hasBack === false, st1.json);
     const upBack = await h.call('POST', `/api/public/register/${rid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'x-doc-type': 'id_back', 'Content-Type': 'image/png' } });
+      { raw: true, headers: { 'x-doc-type': 'id_back', 'x-upload-token': reg.json.uploadToken, 'Content-Type': 'image/png' } });
     h.check('back completes -> verifying', upBack.status === 200 &&
       upBack.json.hasDocument === true && upBack.json.status === 'verifying', upBack.json);
     const chg = await h.call('POST', '/api/admin/change-password',
@@ -119,8 +129,10 @@ const persistence = require('../src/persistence');
     const fcmOff = createFcm({ env: {}, fetchImpl: mockGoogle });
     const offRes = await fcmOff.sendToTokens(['f'.repeat(100)], { title: 't', body: 'b' });
     h.check('fcm inert without credentials', offRes.configured === false && offRes.skipped === 'no-credentials');
-    const health2 = await h.call('GET', '/api/health');
-    h.check('health push status', health2.json.push && health2.json.push.configured === false, health2.json.push);
+    const health2 = await h.call('GET', '/api/admin/health', undefined, r1.json.token);
+    h.check('admin health push+backup status', health2.status === 200 &&
+      health2.json.push && health2.json.push.configured === false &&
+      health2.json.backup && health2.json.backup.configured === false, health2.json);
     const testPush = await h.call('POST', '/api/admin/notifications/test-push', {}, r1.json.token);
     h.check('admin test-push endpoint responds honestly',
       testPush.status === 200 && testPush.json.configured === false, testPush.json);
@@ -152,11 +164,14 @@ const persistence = require('../src/persistence');
     const env = {
       BACKUP_S3_ENDPOINT: 'https://s3.us-east-005.backblazeb2.com',
       BACKUP_S3_BUCKET: 'wesal-backup', S3_ACCESS_KEY_ID: 'k', S3_SECRET_ACCESS_KEY: 's',
+      JWT_SECRET: 'test-jwt-secret-for-backup-encryption',
     };
     const { db } = require('../src/server');
     const handle = persistence.startBackups(db, tmp, env, mockFetch);
     const up = await handle.snapshot('test');
     h.check('snapshot uploaded to mock B2', up === true && store.size === 1, [...store.keys()]);
+    h.check('snapshot is encrypted (not plaintext SQLite)',
+      ![...store.values()][0].subarray(0, 15).toString().startsWith('SQLite'), [...store.values()][0].length);
     handle.stop();
 
     // restore into a fresh dir

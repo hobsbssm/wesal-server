@@ -23,11 +23,12 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
       password: 'UserPass1', confirmPassword: 'UserPass1',
     });
     const uid = r.json.requestId;
+    const uploadToken = r.json.uploadToken;
     check('register ok', r.status === 201 && !!uid, r.json);
     await call('POST', `/api/public/register/${uid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'Content-Type': 'image/png', 'X-Doc-Type': 'id_front' } });
+      { raw: true, headers: { 'Content-Type': 'image/png', 'X-Doc-Type': 'id_front', 'x-upload-token': uploadToken } });
     await call('POST', `/api/public/register/${uid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'Content-Type': 'image/png', 'X-Doc-Type': 'id_back' } });
+      { raw: true, headers: { 'Content-Type': 'image/png', 'X-Doc-Type': 'id_back', 'x-upload-token': uploadToken } });
     r = await call('POST', `/api/admin/customers/${uid}/approve`, {}, admin);
     check('approve ok', r.status === 200 && /^\d{6}$/.test(r.json.activationCode || ''), r.json);
     r = await call('POST', '/api/public/activate',
@@ -83,7 +84,7 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     // (even a wrong typed code must not lock people already on 1.0.10):
     // server derives version 1.0.10 + code 11 from the filename itself.
     r = await call('PUT', '/api/admin/app-version',
-      { updateUrl: 'https://example.com/wesal-1.0.10.apk', latestVersionCode: 99 }, admin);
+      { updateUrl: 'https://muse.ai/files/x/wesal-1.0.10.apk', latestVersionCode: 99 }, admin);
     check('save 1.0.10 link ok', r.status === 200, r.json);
     r = await call('GET', '/api/public/config');
     check('link filename wins: version 1.0.10, code exactly 11, forced',
@@ -91,23 +92,23 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
       r.json.appVersion.latestVersionCode === 11 &&
       r.json.appVersion.forceUpdate === true, r.json.appVersion);
     r = await call('PUT', '/api/admin/app-version',
-      { updateUrl: 'https://example.com/wesal-1.0.11.apk' }, admin);
+      { updateUrl: 'https://muse.ai/files/x/wesal-1.0.11.apk' }, admin);
     check('save link-only ok', r.status === 200, r.json);
     r = await call('GET', '/api/public/config');
     const av = r.json.appVersion || {};
     check('public config: link + forced + code bumped >11',
-      av.updateUrl === 'https://example.com/wesal-1.0.11.apk' &&
+      av.updateUrl === 'https://muse.ai/files/x/wesal-1.0.11.apk' &&
       av.forceUpdate === true && av.latestVersionCode > 11, av);
     const bumped = av.latestVersionCode;
     // re-saving same link does not bump again
     await call('PUT', '/api/admin/app-version',
-      { updateUrl: 'https://example.com/wesal-1.0.11.apk', latestVersionCode: bumped }, admin);
+      { updateUrl: 'https://muse.ai/files/x/wesal-1.0.11.apk', latestVersionCode: bumped }, admin);
     r = await call('GET', '/api/public/config');
     check('same link re-save: no extra bump', r.json.appVersion.latestVersionCode === bumped,
       r.json.appVersion);
     // a newer link bumps past the previous code (next release cycle)
     await call('PUT', '/api/admin/app-version',
-      { updateUrl: 'https://example.com/wesal-1.0.12.apk', latestVersionCode: bumped }, admin);
+      { updateUrl: 'https://muse.ai/files/x/wesal-1.0.12.apk', latestVersionCode: bumped }, admin);
     r = await call('GET', '/api/public/config');
     check('new link: code bumped again', r.json.appVersion.latestVersionCode === bumped + 1,
       r.json.appVersion);

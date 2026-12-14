@@ -17,9 +17,10 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     r = await call('POST', '/api/public/register',
       { fullName: 'عميل تجريبي', mobile: '777123456', username: 'cust1', password: 'CustPass1' });
     const id = r.json.requestId;
+    const uploadToken = r.json.uploadToken;
     for (const side of ['id_front', 'id_back']) {
       r = await call('POST', `/api/public/register/${id}/id-document`, PNG_1X1, null,
-        { raw: true, headers: { 'x-doc-type': side, 'Content-Type': 'image/png' } });
+        { raw: true, headers: { 'x-doc-type': side, 'x-upload-token': uploadToken, 'Content-Type': 'image/png' } });
     }
     check('id upload ok', r.status === 200, r.json);
 

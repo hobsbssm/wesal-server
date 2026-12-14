@@ -69,7 +69,7 @@ const bank = require('../src/bank-integration');
         { fullName: 'عميل ' + username, mobile, username, password: 'UserPass1' });
       const id = reg.json.requestId;
       await call('POST', `/api/public/register/${id}/id-document`, PNG_1X1, null,
-        { raw: true, headers: { 'x-doc-type': 'id_card', 'Content-Type': 'image/png' } });
+        { raw: true, headers: { 'x-doc-type': 'id_card', 'x-upload-token': reg.json.uploadToken, 'Content-Type': 'image/png' } });
       const ap = await call('POST', `/api/admin/customers/${id}/approve`, {}, admin);
       await call('POST', '/api/public/activate', { identifier: username, activationCode: ap.json.activationCode });
       const l = await call('POST', '/api/public/login', { identifier: username, password: 'UserPass1' });

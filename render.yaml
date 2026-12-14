@@ -31,6 +31,15 @@ services:
         sync: false
       - key: S3_SECRET_ACCESS_KEY
         sync: false
+      # Optional hardening (set in dashboard; code works without them:
+      # data/backup keys derive from JWT_SECRET, setup token unset = open
+      # first-run setup only while no employee exists).
+      - key: WESAL_DATA_KEY
+        sync: false
+      - key: WESAL_SETUP_TOKEN
+        sync: false
+      - key: WESAL_BACKUP_KEY
+        sync: false
       # FCM push: upload Firebase service-account JSON as Render Secret File
       # named exactly wesal-firebase-adminsdk.json (mounted at /etc/secrets/).
       - key: FCM_SERVICE_ACCOUNT_PATH

@@ -43,14 +43,15 @@ const { makeHarness, PNG_1X1 } = require('./helper');
       password: 'CustPass1',
     });
     const uid = r.json.requestId;
+    const uploadToken = r.json.uploadToken;
     check('register ok on legacy DB', r.status === 201 && !!uid, r.json);
 
     r = await call('POST', `/api/public/register/${uid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'Content-Type': 'image/png', 'x-doc-type': 'id_front' } });
+      { raw: true, headers: { 'Content-Type': 'image/png', 'x-doc-type': 'id_front', 'x-upload-token': uploadToken } });
     check('front upload 200 (was 500 NOT NULL file_path)',
       r.status === 200 && r.json.hasFront === true, r.json);
     r = await call('POST', `/api/public/register/${uid}/id-document`, PNG_1X1, null,
-      { raw: true, headers: { 'Content-Type': 'image/png', 'x-doc-type': 'id_back' } });
+      { raw: true, headers: { 'Content-Type': 'image/png', 'x-doc-type': 'id_back', 'x-upload-token': uploadToken } });
     check('back upload 200 + complete -> verifying',
       r.status === 200 && r.json.hasDocument === true &&
       r.json.accountStatus === 'verifying', r.json);

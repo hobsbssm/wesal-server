@@ -322,6 +322,35 @@ db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_refresh ON sessions(refresh_has
       }
     } catch { /* lost file: row stays, reported unavailable */ }
   }
+  // Migration: pre-DB-storage schema had file_path TEXT NOT NULL, but new
+  // uploads store bytes in `data` with file_path NULL — on a restored live
+  // DB every ID upload died with NOT NULL constraint failed (500,
+  // «حدث خطأ في الخادم») while fresh DBs worked. Rebuild without NOT NULL.
+  const fp = db.prepare('PRAGMA table_info(documents)').all()
+    .find((c) => c.name === 'file_path');
+  if (fp && fp.notnull) {
+    db.exec('PRAGMA foreign_keys=OFF');
+    try {
+      db.exec(`BEGIN;
+        CREATE TABLE documents_new(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id TEXT NOT NULL REFERENCES users(id),
+          doc_type TEXT NOT NULL, file_path TEXT, mime TEXT, size INTEGER,
+          data BLOB, created_at TEXT NOT NULL);
+        INSERT INTO documents_new(id,user_id,doc_type,file_path,mime,size,data,created_at)
+          SELECT id,user_id,doc_type,file_path,mime,size,data,created_at FROM documents;
+        DROP TABLE documents;
+        ALTER TABLE documents_new RENAME TO documents;
+        CREATE INDEX IF NOT EXISTS idx_documents_user ON documents(user_id, id DESC);
+        COMMIT;`);
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch { /* no txn */ }
+      throw e;
+    } finally {
+      db.exec('PRAGMA foreign_keys=ON');
+    }
+    console.log('[migration] documents.file_path NOT NULL dropped (table rebuilt)');
+  }
 }
 db.exec(`CREATE TABLE IF NOT EXISTS employee_device_tokens(
   id INTEGER PRIMARY KEY AUTOINCREMENT,

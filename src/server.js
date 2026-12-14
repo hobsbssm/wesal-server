@@ -2646,7 +2646,13 @@ const server = http.createServer(async (req, res) => {
               : `${labels[next]}.${reason ? ' السبب: ' + reason : ''} تواصل معنا عبر واتساب: ${WHATSAPP_URL}`),
             row.id, { accountStatus: next });
           audit('employee', emp.id, emp.username, 'customer_status', row.id, next, ip, { from: row.status });
-          const out = { ok: true, status: next, accountStatus: next, customerNumber };
+          const out = { ok: true, status: next, accountStatus: next, customerNumber,
+            // Explicit so the admin app never composes a WhatsApp message
+            // with an empty code when re-approving an activated account.
+            activated: !!row.activated, activationIssued: !!activation };
+          if (next === 'approved' && row.activated) {
+            out.message = 'الحساب مفعّل مسبقًا، لا يحتاج رمز تفعيل — يسجّل العميل الدخول مباشرة';
+          }
           if (activation) {
             out.activationCode = activation.code; // shown once to the employee; stored hashed only
             out.activationExpiresAt = activation.expiresAt;
@@ -3272,8 +3278,10 @@ const server = http.createServer(async (req, res) => {
         const b = await readJson(req);
         let user = null;
         const idRef = b.userId || b.customerId;
+        // users.id is a UUID TEXT — never parseInt it (that made the id
+        // lookup unmatchable and reissue depended on the mobile fallback).
         if (idRef) user = db.prepare('SELECT * FROM users WHERE id=? OR customer_number=? OR username=? COLLATE NOCASE')
-          .get(parseInt(idRef, 10) || 0, String(idRef), String(idRef));
+          .get(String(idRef), String(idRef), String(idRef));
         if (!user && b.mobile) {
           const m = normalizeMobile(String(b.mobile));
           if (m) user = db.prepare('SELECT * FROM users WHERE mobile=?').get(m);

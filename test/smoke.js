@@ -154,6 +154,14 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     check('admin support reply', r.status === 201 && r.json.status === 'answered', r.json);
     r = await call('GET', `/api/user/support/tickets/${ticketId}`, undefined, user);
     check('user sees reply', r.json.messages.length === 2 && r.json.messages[1].senderType === 'employee', r.json);
+    r = await call('GET', '/api/admin/support/tickets', undefined, admin);
+    check('admin ticket list card data', r.json.items.length === 1 &&
+      r.json.items[0].lastMessage.body === 'اكتمل تحويلك، الإيصال متاح.' &&
+      r.json.items[0].lastMessage.senderType === 'employee' &&
+      !!r.json.items[0].user.fullName, r.json);
+    r = await call('GET', '/api/user/support/tickets', undefined, user);
+    check('user ticket list lastMessage', r.json.items.length === 1 &&
+      r.json.items[0].lastMessage.senderType === 'employee', r.json);
     r = await call('GET', '/api/public/faq');
     check('public FAQ seeded', r.json.items.length >= 3, r.json);
 

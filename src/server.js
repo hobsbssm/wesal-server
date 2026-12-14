@@ -1094,6 +1094,11 @@ function ticketItem(t, withMessages) {
   };
   const u = db.prepare('SELECT full_name,mobile,username FROM users WHERE id=?').get(t.user_id);
   item.user = u ? { fullName: u.full_name, mobile: u.mobile, username: u.username } : null;
+  const last = db.prepare('SELECT * FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT 1').get(t.id);
+  item.lastMessage = last ? {
+    body: last.body, senderType: last.sender_type, senderName: last.sender_name,
+    createdAt: last.created_at,
+  } : null;
   if (withMessages) {
     item.messages = db.prepare('SELECT * FROM support_messages WHERE ticket_id=? ORDER BY id ASC').all(t.id)
       .map((m) => ({

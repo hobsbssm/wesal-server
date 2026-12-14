@@ -406,8 +406,8 @@ const appVersionInfo = () => {
 // already on that exact build (code equal, not lower) stay unlocked.
 // Code scheme so far: 1.0.x shipped with code x+1 (1.0.10 = 11). Add any
 // future non-1.0.x release to this registry when it is built.
-const KNOWN_VERSION_CODES = { '1.0.10': 11 };
-const CURRENT_CLIENT_CODE = 11; // newest customer build delivered; bump per release
+const KNOWN_VERSION_CODES = { '1.0.10': 11, '1.0.11': 12, '1.0.12': 13 };
+const CURRENT_CLIENT_CODE = 13; // newest customer build delivered; bump per release
 function versionFromUpdateUrl(updateUrl) {
   const m = /wesal-(\d+)\.(\d+)\.(\d+)\.apk(?:[?#]|$)/i.exec(updateUrl || '');
   if (!m) return null;

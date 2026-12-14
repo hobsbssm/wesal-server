@@ -1649,7 +1649,11 @@ const server = http.createServer(async (req, res) => {
       const row = mobile
         ? db.prepare('SELECT * FROM users WHERE mobile=?').get(mobile)
         : db.prepare('SELECT * FROM users WHERE username=? COLLATE NOCASE').get(identifier);
-      if (row && row.status === 'approved') {
+      // Register for ANY existing account, whatever its status: dropping
+      // the request for non-approved customers (needs_data/pending) left
+      // them told "sent" with nothing in the admin app. Whether to issue
+      // the code is the admin's decision, not a reason to drop silently.
+      if (row) {
         db.prepare('UPDATE users SET password_reset_requested_at=?, updated_at=? WHERE id=?')
           .run(now(), now(), row.id);
         notify('admin', null, 'password_reset_request', 'طلب استعادة كلمة المرور',

@@ -119,6 +119,39 @@ const { boot, makeHarness, PNG_1X1 } = require('./helper');
     check('clearing link unlocks', r.json.appVersion.updateUrl === '' &&
       r.json.appVersion.forceUpdate === false, r.json.appVersion);
 
+    // ----- regression: non-approved (needs_data) customer reset request
+    // must still register + notify admin, never silently dropped -----
+    r = await call('POST', '/api/public/register', {
+      fullName: 'عميل غير مفعّل', mobile: '777999111', username: 'resettest2',
+      password: 'CustPass123',
+    });
+    const uid2 = r.json.requestId;
+    check('register needs_data customer ok', r.status === 201 && !!uid2, r.json);
+    r = await call('GET', '/api/admin/notifications', undefined, admin);
+    const resetNotifsBefore = (r.json.items || r.json.notifications || [])
+      .filter((n) => n.type === 'password_reset_request').length;
+    r = await call('POST', '/api/public/forgot-password', { identifier: 'resettest2' });
+    check('needs_data forgot request ok', r.status === 200 && r.json.ok === true, r.json);
+    r = await call('GET', '/api/admin/customers', undefined, admin);
+    const cust3 = (r.json.customers || r.json.items || []).find((c) => c.id === uid2);
+    check('needs_data: passwordResetRequested=true + timestamp',
+      !!cust3 && cust3.passwordResetRequested === true && !!cust3.passwordResetRequestedAt, cust3);
+    r = await call('GET', '/api/admin/notifications', undefined, admin);
+    const resetNotifsAfter = (r.json.items || r.json.notifications || [])
+      .filter((n) => n.type === 'password_reset_request').length;
+    check('needs_data: admin notification created',
+      resetNotifsAfter === resetNotifsBefore + 1,
+      { before: resetNotifsBefore, after: resetNotifsAfter });
+    // unknown identifier: same generic response, no new notification
+    r = await call('POST', '/api/public/forgot-password', { identifier: 'nosuchuser99' });
+    check('unknown identifier generic ok', r.status === 200 && r.json.ok === true, r.json);
+    r = await call('GET', '/api/admin/notifications', undefined, admin);
+    check('unknown identifier: no notification',
+      (r.json.items || r.json.notifications || [])
+        .filter((n) => n.type === 'password_reset_request').length === resetNotifsAfter);
+    r = await call('DELETE', `/api/admin/customers/${uid2}`, undefined, admin);
+    check('needs_data throwaway deleted', r.status === 200, r.json);
+
     // cleanup throwaway customer
     r = await call('DELETE', `/api/admin/customers/${uid}`, undefined, admin);
     check('throwaway customer deleted', r.status === 200, r.json);
